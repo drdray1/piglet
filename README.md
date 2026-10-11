@@ -27,6 +27,8 @@ Designed for **[Seeed XIAO ESP32-S3](https://wiki.seeedstudio.com/xiao_esp32s3_g
 - OLED live status display  
 - Optional battery monitoring (board dependent)  
 - Automatic STA connect with AP fallback  
+- **Home network auto-return** — detects your home SSID while wardriving, automatically connects and uploads pending CSVs, then resumes wardriving once you drive out of range again
+- **Network whitelist** — list up to 10 SSIDs (`ssidWhitelist1`–`10`, or the web UI) that are scanned but never written to the CSV; also applied to BLE device names
 - Optimized for mobile wardriving or warWalking!
 - **ESP-Now Mesh Node mode** — pair with a coordinator device for multi-node wardriving
 - **Mesh auto-start on boot** — configure `meshModeOnBoot` to automatically enter Core or Node mode after uploads complete, bypassing the AP window
@@ -230,7 +232,7 @@ reference](docs/setup/config-reference.md)**
 
 Most settings are also editable from the web UI — connect to the Wardriver AP
 (`http://192.168.4.1`) or reach the device on your home network, and use the
-**Config** panel. A few (node roles, blacklist, dedup) are SD-config-only by
+**Config** panel. A few (node roles, MAC blacklist, dedup) are SD-config-only by
 design.
 
 > **`autoStartAfterUpload=true` hides the web UI.** The device drops the home

@@ -1,11 +1,12 @@
-// Host-side tests for the save-file blacklist filter ordering that gates CSV
-// writes in the TDongleC5 sketch — appendBleRow (TDongleC5_Piglet.ino:704-711)
-// and the mirrored guard in appendWigleRow (:650-657). appendBleRow/appendWigleRow
-// touch logFile/SD and can't run host-side, so this exercises the decision the
-// sketch makes BEFORE the write: drop-on-SSID-or-name, then drop-on-MAC but only
-// when the address string is full-length (the `>= 17` gate), then format. The
-// format step is the same formatBleRow() the firmware writes (BleCsv.h), so the
-// "drop happens before format, never after" contract is pinned end to end.
+// Host-side tests for the filter ordering that gates CSV writes — appendBleRow
+// and the mirrored guard in appendWigleRow (SDUtils.cpp and the TDongleC5
+// sketch). Those touch logFile/SD and can't run host-side, so this exercises
+// the decision the firmware makes BEFORE the write: drop on a network-whitelist
+// match (SSID or BLE name; exact, case-sensitive, empty slots never match), then
+// drop on a MAC-blacklist match but only when the address string is full-length
+// (the `>= 17` gate), then format. The format step is the same formatBleRow()
+// the firmware writes (BleCsv.h), so the "drop happens before format, never
+// after" contract is pinned end to end.
 #include "doctest.h"
 #include <string>
 #include <algorithm>
@@ -14,14 +15,24 @@
 
 namespace {
 
+// Mirror of cfgSsidWhitelisted(): the firmware compares Arduino Strings, which
+// is the same exact byte compare as std::string ==.
+const int WL_SLOTS = 10;
+bool whitelisted(const std::string* wl, const std::string& name) {
+  if (name.empty()) return false;
+  for (int i = 0; i < WL_SLOTS; i++)
+    if (!wl[i].empty() && wl[i] == name) return true;
+  return false;
+}
+
 // Mirror of the appendBleRow / appendWigleRow pre-write guard. Returns true when
-// the row would be dropped (blacklisted), matching the early `return;`s in the
-// sketch. `addr` is the display-form BDA/BSSID string ("AA:BB:CC:DD:EE:FF").
+// the row would be dropped, matching the early returns in the firmware. `addr`
+// is the display-form BDA/BSSID string ("AA:BB:CC:DD:EE:FF").
 bool wouldDrop(const BlacklistMac* macs, uint8_t macCount,
-               const BlacklistSsid* ssids, uint8_t ssidCount,
+               const std::string* wl,
                const std::string& name, const std::string& addr) {
   // 1) name/SSID checked first, before any MAC parse.
-  if (blacklistHasSsid(ssids, ssidCount, name.c_str())) return true;
+  if (whitelisted(wl, name)) return true;
   // 2) MAC checked only for a full-length address (the `>= 17` gate).
   if (addr.length() >= 17) {
     uint8_t bl[6];
@@ -31,28 +42,37 @@ bool wouldDrop(const BlacklistMac* macs, uint8_t macCount,
   return false;
 }
 
-// Small builder so each test starts from a known blacklist.
+// Small builder so each test starts from a known filter set.
 struct BL {
-  BlacklistMac  macs[CFG_MAX_BLACKLIST];  uint8_t macCount = 0;
-  BlacklistSsid ssids[CFG_MAX_BLACKLIST]; uint8_t ssidCount = 0;
+  BlacklistMac macs[CFG_MAX_BLACKLIST];  uint8_t macCount = 0;
+  std::string  wl[WL_SLOTS];             int wlCount = 0;
   void addMac(const char* v)  { blacklistMacAdd(macs, &macCount, CFG_MAX_BLACKLIST, v); }
-  void addSsid(const char* v) { blacklistSsidAdd(ssids, &ssidCount, CFG_MAX_BLACKLIST, v); }
+  void addSsid(const char* v) { if (wlCount < WL_SLOTS) wl[wlCount++] = v; }
   bool drops(const std::string& name, const std::string& addr) {
-    return wouldDrop(macs, macCount, ssids, ssidCount, name, addr);
+    return wouldDrop(macs, macCount, wl, name, addr);
   }
 };
 
 }  // namespace
 
-TEST_CASE("blacklisted SSID/name drops the row before the MAC is even parsed") {
+TEST_CASE("whitelisted SSID/name drops the row before the MAC is even parsed") {
   BL bl;
   bl.addSsid("iPhone");
-  // Address is NOT blacklisted, but the name is -> dropped on the name check.
+  // Address is NOT blacklisted, but the name is listed -> dropped on the name check.
   CHECK(bl.drops("iPhone", "AA:BB:CC:DD:EE:FF"));
-  // Case-insensitive, carried through from blacklistHasSsid.
-  CHECK(bl.drops("IPHONE", "AA:BB:CC:DD:EE:FF"));
+  // Exact and case-sensitive: other casings and longer names pass.
+  CHECK_FALSE(bl.drops("IPHONE", "AA:BB:CC:DD:EE:FF"));
+  CHECK_FALSE(bl.drops("iPhone 14", "AA:BB:CC:DD:EE:FF"));
   // A different name with the same (unlisted) address passes.
   CHECK_FALSE(bl.drops("SomeBeacon", "AA:BB:CC:DD:EE:FF"));
+}
+
+TEST_CASE("empty whitelist slots never match a blank SSID / unnamed BLE device") {
+  BL bl;                       // all 10 slots empty
+  CHECK_FALSE(bl.drops("", "AA:BB:CC:DD:EE:FF"));
+  bl.wl[3] = "MyHomeNet";      // a gap before the used slot is fine
+  CHECK_FALSE(bl.drops("", "AA:BB:CC:DD:EE:FF"));
+  CHECK(bl.drops("MyHomeNet", "AA:BB:CC:DD:EE:FF"));
 }
 
 TEST_CASE("blacklisted MAC drops the row when the address is full-length") {
@@ -80,7 +100,7 @@ TEST_CASE("clean row passes the filter, then formats to the 14-column BLE line")
   bl.addMac("AA:BB:CC:DD:EE:FF");
 
   const std::string name = "AirTagLike";
-  const std::string addr = "11:22:33:44:55:66";  // neither blacklisted
+  const std::string addr = "11:22:33:44:55:66";  // neither listed
   REQUIRE_FALSE(bl.drops(name, addr));
 
   // Only after passing the guard does the sketch format/write the row.
@@ -93,7 +113,7 @@ TEST_CASE("clean row passes the filter, then formats to the 14-column BLE line")
   CHECK(row.rfind("11:22:33:44:55:66", 0) == 0);  // row starts with the BDA
 }
 
-TEST_CASE("name blacklist beats a clean MAC; MAC blacklist beats a clean name") {
+TEST_CASE("name whitelist beats a clean MAC; MAC blacklist beats a clean name") {
   BL bl;
   bl.addSsid("BadName");
   bl.addMac("AA:BB:CC:DD:EE:FF");

@@ -30,6 +30,9 @@ double   lastLat = 0, lastLon = 0, lastAlt = 0, lastAcc = 0;
 uint32_t lastGpsValidMs = 0;          // millis() when position was last cached
 const uint32_t GPS_CACHE_MAX_MS = 180000UL;  // discard cache after 3 min
 
+// See Scanner.h — set below when cfg.homeSsid is seen in a scan result.
+bool homeNetworkSeen = false;
+
 // ---- Result processor (shared between sync and async paths) ----
 static void processScanResults(int n) {
   if (n <= 0) { WiFi.scanDelete(); return; }
@@ -41,6 +44,10 @@ static void processScanResults(int n) {
 
   uint32_t wrote = 0;
   for (int i = 0; i < n; i++) {
+    // Periodic cooperative yield so a large batch (dense-area scan) doesn't
+    // monopolize the CPU between appendWigleRow()'s own flush-triggered yields.
+    if ((i & 0x0F) == 15) yield();
+
     int ch = WiFi.channel(i);
     ChannelBands b = classifyChannel(ch);
     bool is2g = b.is2g;
@@ -55,11 +62,17 @@ static void processScanResults(int n) {
     int    rssi   = WiFi.RSSI(i);
     String authStr = authModeToString(WiFi.encryptionType(i));
 
+    // Exact, case-sensitive match against the configured home network —
+    // lets the device notice it has returned home mid-drive instead of
+    // only checking at boot.
+    if (!homeNetworkSeen && cfg.homeSsid.length() > 0 && ssid == cfg.homeSsid) {
+      homeNetworkSeen = true;
+    }
+
     if (is2g) networksFound2G++;
     else      networksFound5G++;
 
-    appendWigleRow(mac, ssid, authStr, firstSeen, ch, rssi, g.lat, g.lon, g.altM, g.accM);
-    wrote++;
+    if (appendWigleRow(mac, ssid, authStr, firstSeen, ch, rssi, g.lat, g.lon, g.altM, g.accM)) wrote++;
   }
 
   WiFi.scanDelete();

@@ -77,18 +77,37 @@ struct Config {
   uint8_t       nodeRoleCount   = 0;
   NodeRoleEntry nodeRoles[CFG_MAX_NODE_ROLES] = {};
 
-  // ---- Save-file blacklist (Core/standalone only; SD-config-only) ----
-  // SSIDs/BLE-names and MAC/BSSIDs listed here are never written to the CSV.
-  // One entry per line (key repeated), with an optional inline '# label':
+  // ---- MAC blacklist (Core/standalone only; SD-config-only) ----
+  // MAC/BSSIDs listed here are never written to the CSV. One entry per line
+  // (key repeated), with an optional inline '# label':
   //   blacklistMac=AA:BB:CC:DD:EE:FF   # My phone     (colons or bare 12-hex)
-  //   blacklistSsid=MyHomeNet          # Home network (also matches BLE names)
-  // Matching is exact (MAC = 6-byte equality; SSID/name = case-insensitive whole
-  // string). Enforced at CSV write time, so it covers both local scans and
-  // mesh-forwarded node observations.
+  // Exact 6-byte match, enforced at CSV write time, so it covers both local
+  // scans and mesh-forwarded node observations. To exclude by SSID / BLE name
+  // use ssidWhitelist below.
   uint8_t       blacklistMacCount  = 0;
   BlacklistMac  blacklistMacs[CFG_MAX_BLACKLIST]  = {};
-  uint8_t       blacklistSsidCount = 0;
-  BlacklistSsid blacklistSsids[CFG_MAX_BLACKLIST] = {};
+
+  // When true (default): if the configured home SSID is seen in a scan
+  // result while wardriving, the device stops scanning, connects to it, and
+  // uploads pending CSVs automatically. Mutually exclusive with
+  // autoStartAfterUpload -- enforced in cfgEnforceMutualExclusion() so the
+  // two features can never both be active (one wants to leave home Wi-Fi
+  // for good after boot, the other wants to return to it mid-drive).
+  bool uploadOnNetworkSeen = true;
+
+  // Ceiling for SD-over-SPI clock negotiation (Hz). Boot tries a descending
+  // ladder of speeds up to this cap and uses the fastest one that mounts
+  // successfully. Lower this if you see SD write errors/corruption on
+  // marginal wiring (e.g. long breadboard jumpers); default is a commonly-
+  // safe ceiling for SD-over-SPI. Requires reboot.
+  uint32_t sdMaxSpiHz = 20000000;
+
+  // Network whitelist: up to 10 SSIDs that are scanned normally (still count
+  // toward Found totals) but are never written to the CSV log -- e.g. your
+  // own home/work network you don't want captured. Exact, case-sensitive
+  // match. Empty slots are ignored. Applies to both local scanning and
+  // mesh-forwarded records written by this device, and to BLE device names.
+  String ssidWhitelist[10];
 };
 
 const PinMap& detectPinsByChip();
@@ -100,7 +119,13 @@ bool parseKeyValueLine(const String& lineIn, String& keyOut, String& valOut);
 void cfgAssignKV(const String& k, const String& v);
 uint8_t cfgRoleForMac(const uint8_t mac[6]);  // node role by MAC, or nodeDefaultRole
 bool cfgBlacklistedMac(const uint8_t mac[6]);  // true if MAC/BSSID is blacklisted
-bool cfgBlacklistedSsid(const char* ssid);     // true if SSID/BLE-name is blacklisted
+bool cfgSsidWhitelisted(const String& ssid);   // true if SSID/BLE-name is on the network whitelist
 void validateConfig();   // clamp cross-field constraints after a load
 bool loadConfigFromSD();
 bool saveConfigToSD();
+
+// Forces uploadOnNetworkSeen off whenever autoStartAfterUpload is on, so the
+// two mutually-exclusive STA-connection behaviors never both run. Call after
+// any bulk config change (file load, Web UI save) -- not from cfgAssignKV()
+// itself, since key order within a save is not guaranteed.
+void cfgEnforceMutualExclusion();

@@ -103,14 +103,10 @@ void cfgAssignKV(const String& k, const String& v) {
   }
 
   // Save-file blacklist: one entry per line (key repeated), exact match. The
-  // value is a MAC (12-hex or colon form) / SSID, optionally followed by an
-  // inline '# label'. blacklist*Add captures the label and upserts.
+  // value is a MAC (12-hex or colon form), optionally followed by an inline
+  // '# label'. blacklistMacAdd captures the label and upserts.
   if (k == "blacklistMac") {
     blacklistMacAdd(cfg.blacklistMacs, &cfg.blacklistMacCount, CFG_MAX_BLACKLIST, v.c_str());
-    return;
-  }
-  if (k == "blacklistSsid") {
-    blacklistSsidAdd(cfg.blacklistSsids, &cfg.blacklistSsidCount, CFG_MAX_BLACKLIST, v.c_str());
     return;
   }
 
@@ -185,6 +181,21 @@ void cfgAssignKV(const String& k, const String& v) {
     String vv = v; vv.toLowerCase();
     cfg.dedupEnabled = (vv == "true" || vv == "1");
   }
+  else if (k == "uploadOnNetworkSeen") {
+    String vv = v; vv.toLowerCase();
+    cfg.uploadOnNetworkSeen = (vv == "true" || vv == "1");
+  }
+  else if (k == "sdMaxSpiHz") {
+    long hz = v.toInt();
+    if (hz >= 400000 && hz <= 40000000) cfg.sdMaxSpiHz = (uint32_t)hz;  // sanity-clamp to a plausible SPI range
+  }
+  else if (k.startsWith("ssidWhitelist")) {
+    // Keys are ssidWhitelist1..ssidWhitelist10 (1-indexed in the file/UI,
+    // 0-indexed in the array). Assign unconditionally -- including empty
+    // strings -- so a slot can be cleared by saving it blank from the Web UI.
+    int idx = k.substring(13).toInt();  // strlen("ssidWhitelist") == 13
+    if (idx >= 1 && idx <= 10) cfg.ssidWhitelist[idx - 1] = v;
+  }
 }
 
 uint8_t cfgRoleForMac(const uint8_t mac[6]) {
@@ -195,8 +206,22 @@ bool cfgBlacklistedMac(const uint8_t mac[6]) {
   return blacklistHasMac(cfg.blacklistMacs, cfg.blacklistMacCount, mac);
 }
 
-bool cfgBlacklistedSsid(const char* ssid) {
-  return blacklistHasSsid(cfg.blacklistSsids, cfg.blacklistSsidCount, ssid);
+// Network whitelist check, shared by the Wi-Fi and BLE row writers. Exact,
+// case-sensitive; empty slots never match, so a blank SSID/name (hidden
+// network, unnamed BLE device) is never filtered by an unused slot.
+bool cfgSsidWhitelisted(const String& ssid) {
+  if (ssid.length() == 0) return false;
+  for (uint8_t i = 0; i < 10; i++) {
+    if (cfg.ssidWhitelist[i].length() > 0 && cfg.ssidWhitelist[i] == ssid) return true;
+  }
+  return false;
+}
+
+void cfgEnforceMutualExclusion() {
+  if (cfg.autoStartAfterUpload && cfg.uploadOnNetworkSeen) {
+    Serial.println("[CFG] autoStartAfterUpload + uploadOnNetworkSeen both on -- forcing uploadOnNetworkSeen off");
+    cfg.uploadOnNetworkSeen = false;
+  }
 }
 
 // Clamp cross-field / out-of-range constraints that single-key parsing in
@@ -235,6 +260,7 @@ bool loadConfigFromSD() {
       }
     }
     f.close();
+    cfgEnforceMutualExclusion();
 
     Serial.println("[CFG] Loaded config from /wardriver.cfg:");
     Serial.print("      wardriverSsid: "); Serial.println(cfg.wardriverSsid);
@@ -345,6 +371,25 @@ bool saveConfigToSD() {
   f.print("autoStartAfterUpload="); f.println(cfg.autoStartAfterUpload ? "true" : "false");
 
   f.println("");
+  f.println("# Connect + upload automatically when the home SSID is seen while wardriving.");
+  f.println("# Mutually exclusive with autoStartAfterUpload -- enabling that always forces");
+  f.println("# this off. Default: true.");
+  f.print("uploadOnNetworkSeen="); f.println(cfg.uploadOnNetworkSeen ? "true" : "false");
+
+  f.println("");
+  f.println("# SD-over-SPI clock ceiling in Hz. Boot negotiates the fastest speed up to");
+  f.println("# this that mounts successfully. Lower if you see SD write errors/corruption");
+  f.println("# on marginal wiring (default 20000000 = 20 MHz).");
+  f.print("sdMaxSpiHz="); f.println(cfg.sdMaxSpiHz);
+
+  f.println("");
+  f.println("# Network whitelist: up to 10 SSIDs that are scanned but never logged to CSV.");
+  f.println("# Exact, case-sensitive match. Leave blank to disable a slot.");
+  for (uint8_t i = 0; i < 10; i++) {
+    f.print("ssidWhitelist"); f.print(i + 1); f.print("="); f.println(cfg.ssidWhitelist[i]);
+  }
+
+  f.println("");
   f.println("# ---- BLE Wardriving (optional) ----");
   f.println("# Passively scan for Bluetooth LE devices alongside Wi-Fi and log");
   f.println("# them to the same CSV with Type=BLE. Requires reboot if changing bleEnabled.");
@@ -377,11 +422,10 @@ bool saveConfigToSD() {
 
   f.println("");
   f.println("# ---- Save-file blacklist (never written to the CSV) ----");
-  f.println("# One entry per line. Exact match; up to 16 of each. MACs accept");
-  f.println("# colons or bare 12-hex. SSIDs are case-insensitive and also match");
-  f.println("# BLE device names. Add an inline '# label' to note what each is.");
+  f.println("# One MAC/BSSID per line. Exact match; up to 16. Accepts colons or bare");
+  f.println("# 12-hex. Add an inline '# label' to note what each is. To exclude by");
+  f.println("# SSID / BLE name use the ssidWhitelist keys above instead.");
   f.println("#   blacklistMac=AA:BB:CC:DD:EE:FF   # My phone");
-  f.println("#   blacklistSsid=MyHomeNet          # Home network");
   for (uint8_t i = 0; i < cfg.blacklistMacCount; i++) {
     const uint8_t* m = cfg.blacklistMacs[i].mac;
     char line[80];
@@ -389,11 +433,6 @@ bool saveConfigToSD() {
              m[0], m[1], m[2], m[3], m[4], m[5]);
     f.print(line);
     if (cfg.blacklistMacs[i].label[0]) { f.print("   # "); f.print(cfg.blacklistMacs[i].label); }
-    f.println("");
-  }
-  for (uint8_t i = 0; i < cfg.blacklistSsidCount; i++) {
-    f.print("blacklistSsid="); f.print(cfg.blacklistSsids[i].name);
-    if (cfg.blacklistSsids[i].label[0]) { f.print("   # "); f.print(cfg.blacklistSsids[i].label); }
     f.println("");
   }
 

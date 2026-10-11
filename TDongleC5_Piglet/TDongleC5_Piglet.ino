@@ -51,7 +51,7 @@
 #include "BleCsv.h"       // formatBleRow, formatBda/parseBda, bleChannelToFreq, bleAddrTypeToString
 #include "JcmkBle.h"      // jcmk_ble_obs_msg_t (type 6 wire frame), jcmkBleParse
 #include "NodeRole.h"     // per-node scan roles (wifi/ble/both)
-#include "Blacklist.h"    // save-file blacklist (MAC / SSID-BLE-name)
+#include "Blacklist.h"    // MAC blacklist
 #include "BleDedupe.h"    // per-device log-once dedupe ring
 #include "GpsFix.h"       // GpsFix POD returned by captureGpsFix()
 
@@ -72,7 +72,7 @@
 #endif
 
 // Firmware version
-#define FIRMWARE_VERSION "v2.58"
+#define FIRMWARE_VERSION "v2.635"
 
 // ---------------- Pins (T-DONGLE C5) ----------------
 struct PinMap {
@@ -198,11 +198,21 @@ struct Config {
   NodeRoleEntry nodeRoles[CFG_MAX_NODE_ROLES];
   uint8_t      nodeRoleCount = 0;
 
-  // ---- Save-file blacklist (never written to CSV; exact match) ----
+  // ---- MAC blacklist (never written to CSV; exact match) ----
   BlacklistMac  blacklistMacs[CFG_MAX_BLACKLIST];
   uint8_t       blacklistMacCount = 0;
-  BlacklistSsid blacklistSsids[CFG_MAX_BLACKLIST];
-  uint8_t       blacklistSsidCount = 0;
+  // Ceiling for SD-over-SPI clock negotiation (Hz). Boot tries a descending
+  // ladder of speeds up to this cap and uses the fastest one that mounts
+  // successfully. Lower this if you see SD write errors/corruption on
+  // marginal wiring; default is a commonly-safe ceiling for SD-over-SPI.
+  uint32_t sdMaxSpiHz = 20000000;
+  // Up to 10 SSIDs that will never be logged (exact, case-sensitive match).
+  // Empty slots never match, so blank/hidden SSIDs are not accidentally filtered.
+  String ssidWhitelist[10];
+  // When true (default): if the configured home SSID is seen in a scan
+  // result while wardriving, the device stops scanning, connects to it, and
+  // uploads pending CSVs automatically.
+  bool uploadOnNetworkSeen = true;
 };
 
 Config cfg;
@@ -268,6 +278,11 @@ static uint32_t prevUploadTotal = 0;
 static bool userScanOverride = false;
 static bool autoPaused = false;
 
+// Set when the configured home SSID (cfg.homeSsid) is seen in a scan result
+// while wardriving. Consumed by checkHomeNetworkReturn(), which connects to
+// it and runs the upload flow, then clears the flag.
+static bool homeNetworkSeen = false;
+
 // AP window
 static uint32_t apStartMs = 0;
 static bool apClientSeen = false;
@@ -308,6 +323,23 @@ static int      wigleLastHttpCode = 0;
 
 static const char* WDGWARS_HOST = "wdgwars.pl";
 static const uint16_t WDGWARS_PORT = 443;
+
+// A 202 response only means the CSV was received and queued for import —
+// it does NOT mean the server has finished processing it. Blocking the
+// upload loop for up to 45 s per file waiting on that made both WDGoWars
+// and WiGLE uploads (which run right after it, for the same file) look
+// hung even though the file had already reached the server. Instead, the
+// job is queued here and checked opportunistically from loop() via
+// wdgwarsServicePendingJobs(), without blocking anything.
+struct WdgwarsPendingJob {
+  int      jobId;
+  String   filename;
+  uint32_t queuedAtMs;
+  uint32_t lastCheckMs;
+};
+static std::vector<WdgwarsPendingJob> wdgwarsPendingJobs;
+static const uint32_t WDGWARS_JOB_CHECK_INTERVAL_MS = 4000;            // min gap between checks
+static const uint32_t WDGWARS_JOB_MAX_AGE_MS        = 5UL * 60UL * 1000UL; // give up after 5 min
 
 static const char* WIGLE_HOST = "api.wigle.net";
 static const uint16_t WIGLE_PORT = 443;
@@ -495,7 +527,18 @@ static void cfgAssignKV(const String& k, const String& v) {
       nodeRoleUpsert(cfg.nodeRoles, &cfg.nodeRoleCount, CFG_MAX_NODE_ROLES, mac, role);
   }
   else if (k == "blacklistMac")  blacklistMacAdd(cfg.blacklistMacs, &cfg.blacklistMacCount, CFG_MAX_BLACKLIST, v.c_str());
-  else if (k == "blacklistSsid") blacklistSsidAdd(cfg.blacklistSsids, &cfg.blacklistSsidCount, CFG_MAX_BLACKLIST, v.c_str());
+  else if (k == "sdMaxSpiHz") {
+    long hz = v.toInt();
+    if (hz >= 400000 && hz <= 40000000) cfg.sdMaxSpiHz = (uint32_t)hz;  // sanity-clamp to a plausible SPI range
+  }
+  else if (k.startsWith("ssidWhitelist")) {
+    int idx = k.substring(13).toInt();
+    if (idx >= 1 && idx <= 10) cfg.ssidWhitelist[idx - 1] = v;  // assign even if empty, to allow clearing
+  }
+  else if (k == "uploadOnNetworkSeen") {
+    String vv = v; vv.toLowerCase();
+    cfg.uploadOnNetworkSeen = (vv == "true" || vv == "1");
+  }
 }
 
 // Resolve a node's scan role: explicit node.<mac> entry, else nodeDefaultRole.
@@ -546,6 +589,15 @@ static bool saveConfigToSD() {
   f.print("bleScanDuration="); f.println(cfg.bleScanDuration);
   f.println("# Time between BLE scan windows (s). Forced to >= bleScanDuration + 5.");
   f.print("bleScanInterval="); f.println(cfg.bleScanInterval);
+  f.println("# SD-over-SPI clock ceiling in Hz (default 20000000 = 20 MHz). Lower if you");
+  f.println("# see SD write errors/corruption on marginal wiring.");
+  f.print("sdMaxSpiHz="); f.println(cfg.sdMaxSpiHz);
+  f.println("# SSIDs that will never be logged (up to 10, exact case-sensitive match).");
+  for (int i = 0; i < 10; i++) {
+    f.print("ssidWhitelist"); f.print(i + 1); f.print("="); f.println(cfg.ssidWhitelist[i]);
+  }
+  f.println("# Connect + upload automatically when the home SSID is seen while wardriving.");
+  f.print("uploadOnNetworkSeen="); f.println(cfg.uploadOnNetworkSeen ? "true" : "false");
 
   f.flush(); f.close();
   Serial.println("[CFG] Saved OK");
@@ -564,6 +616,16 @@ static void validateConfig() {
   if (cfg.bleMaxResults > 2000) cfg.bleMaxResults = 2000;
 }
 
+// autoStartAfterUpload leaves home Wi-Fi for good after boot; uploadOnNetworkSeen
+// wants to return to it mid-drive. Same rule as the main Piglet firmware: the
+// former always wins.
+static void cfgEnforceMutualExclusion() {
+  if (cfg.autoStartAfterUpload && cfg.uploadOnNetworkSeen) {
+    Serial.println("[CFG] autoStartAfterUpload + uploadOnNetworkSeen both on -- forcing uploadOnNetworkSeen off");
+    cfg.uploadOnNetworkSeen = false;
+  }
+}
+
 static bool loadConfigFromSD() {
   if (!sdOk) return false;
   digitalWrite(PINS.tft_cs, HIGH);
@@ -579,6 +641,7 @@ static bool loadConfigFromSD() {
   }
   f.close();
   validateConfig();
+  cfgEnforceMutualExclusion();
 
   Serial.println("[CFG] Loaded config:");
   Serial.print("      homeSsid: ");      Serial.println(cfg.homeSsid);
@@ -701,20 +764,48 @@ struct WifiSeenRing {
   size_t cap_;
 };
 
-// ---- Blacklist helpers (save-file blacklist; exact match, see Blacklist.h) ----
+// ---- CSV filters (exact match) ----
+// MAC blacklist (see Blacklist.h) and the network whitelist, which is shared
+// by the Wi-Fi and BLE row writers. Empty whitelist slots never match, so a
+// blank SSID/name (hidden network, unnamed BLE device) is never filtered.
 static bool cfgBlacklistedMac(const uint8_t mac[6]) {
   return blacklistHasMac(cfg.blacklistMacs, cfg.blacklistMacCount, mac);
 }
-static bool cfgBlacklistedSsid(const char* ssid) {
-  return blacklistHasSsid(cfg.blacklistSsids, cfg.blacklistSsidCount, ssid);
+static bool cfgSsidWhitelisted(const String& ssid) {
+  if (ssid.length() == 0) return false;
+  for (int i = 0; i < 10; i++) {
+    if (cfg.ssidWhitelist[i].length() > 0 && cfg.ssidWhitelist[i] == ssid) return true;
+  }
+  return false;
+}
+
+// Copy `in` into fixed buffer `out` (size outSize), doubling any embedded
+// double-quote characters per CSV escaping rules (RFC4180-style). Truncates
+// safely rather than overflowing if the (unexpectedly long/malformed) input
+// wouldn't fit.
+static void csvEscapeQuotes(const String& in, char* out, size_t outSize) {
+  size_t o = 0;
+  size_t n = in.length();
+  for (size_t i = 0; i < n; i++) {
+    char c = in[i];
+    if (c == '"') {
+      if (o + 2 >= outSize) break;  // no room left for the doubled quote
+      out[o++] = '"';
+      out[o++] = '"';
+    } else {
+      if (o + 1 >= outSize) break;
+      out[o++] = c;
+    }
+  }
+  out[o] = '\0';
 }
 
 // Shared CSV row writer: handles the silent-write-failure recovery and the
 // throttled flush cadence for every row, Wi-Fi or BLE. Both appendWigleRow and
 // appendBleRow funnel through here so they share one flush timer and recovery
 // path (they write to the same file). Caller has already filtered/deduped.
-static void writeCsvLine(const String& line) {
-  if (!sdOk || !logFile) return;
+static bool writeCsvLine(const char* line, size_t len) {
+  if (!sdOk || !logFile) return false;
 
   digitalWrite(PINS.tft_cs, HIGH);
   size_t written = logFile.println(line);
@@ -723,7 +814,7 @@ static void writeCsvLine(const String& line) {
   // Detect silent write failure — if println() returns 0 for a non-empty line,
   // the SD card or file handle is broken. Attempt to reopen the log file once;
   // if that also fails, mark SD as unusable until next boot.
-  if (written == 0 && line.length() > 0) {
+  if (written == 0 && len > 0) {
     static uint8_t consecFails = 0;
     consecFails++;
     Serial.printf("[SD] Write failed (%u consecutive)\n", consecFails);
@@ -739,33 +830,44 @@ static void writeCsvLine(const String& line) {
         sdOk = false;
       }
     }
-    return;
+    return false;
   }
 
+  // Flush less often to avoid stalls (SD writes can block hard). Threshold
+  // tightened from 25 to 16 lines so large batches get broken into smaller
+  // chunks; yield() after each flush gives WiFi/GPS/web-server/watchdog a
+  // chance to run between chunks instead of only after the whole batch.
   static uint32_t lastFlushMs = 0;
   static uint32_t linesSinceFlush = 0;
   linesSinceFlush++;
 
-  if (linesSinceFlush >= 25 || (millis() - lastFlushMs) >= 2000) {
+  if (linesSinceFlush >= 16 || (millis() - lastFlushMs) >= 2000) {
     digitalWrite(PINS.tft_cs, HIGH);
     logFile.flush();
+    yield();
     lastFlushMs = millis();
     linesSinceFlush = 0;
   }
+  return true;
 }
 
-static void appendWigleRow(const String& mac, const String& ssid, const String& auth,
+// Returns true if the row was actually written to the log file, false if it
+// was skipped for any reason (SD unavailable, whitelist/blacklist match,
+// already logged, encoding error).
+static bool appendWigleRow(const String& mac, const String& ssid, const String& auth,
                            const String& firstSeen, int channel, int rssi,
                            double lat, double lon, double altM, double accM) {
-  if (!sdOk || !logFile) return;
+  if (!sdOk || !logFile) return false;
 
-  // Save-file blacklist: drop before dedup so a blacklisted BSSID never occupies
+  // Skip logging for any SSID present in the whitelist (exact, case-sensitive match)
+  if (cfgSsidWhitelisted(ssid)) return false;
+
+  // MAC blacklist: drop before dedup so a blacklisted BSSID never occupies
   // a dedup-ring slot. Covers local scans and mesh-forwarded node observations.
-  if (cfgBlacklistedSsid(ssid.c_str())) return;
   if (mac.length() >= 17) {
     uint8_t bl[6];
     parseBda(mac.c_str(), bl);
-    if (cfgBlacklistedMac(bl)) return;
+    if (cfgBlacklistedMac(bl)) return false;
   }
 
   // Log each BSSID once (covers solo + Core node-forwarded writes via one ring).
@@ -773,45 +875,49 @@ static void appendWigleRow(const String& mac, const String& ssid, const String& 
   // Constructed on first call, which is after loadConfigFromSD() in setup().
   if (cfg.dedupEnabled) {
     static WifiSeenRing gWigleSeen(cfg.bleMaxResults);
-    if (!gWigleSeen.firstTime(mac)) return;
+    if (!gWigleSeen.firstTime(mac)) return false;
   }
 
   // Rotate CSV before it exceeds the WDGoWars 15 MB upload limit
   if (csvRowCount >= CSV_MAX_ROWS) {
     Serial.println("[SD] CSV row limit reached, rotating log file");
     closeLogFile();
-    if (!openLogFile()) return;
+    if (!openLogFile()) return false;
   }
 
-  String safeSsid = ssid;
-  safeSsid.replace("\"", "\"\"");
-
-  String line;
-  line.reserve(256);
-  line += mac; line += ",";
-  line += "\""; line += safeSsid; line += "\",";
-  line += auth; line += ",";
-  line += firstSeen; line += ",";
-  line += String(channel); line += ",";
   // Frequency in MHz (WiGLE 1.6)
   uint32_t freq = 0;
   if      (channel >= 1  && channel <= 13) freq = 2407u + (uint32_t)channel * 5;
   else if (channel == 14)                  freq = 2484u;
   else if (channel >= 32)                  freq = 5000u + (uint32_t)channel * 5;
-  line += String(freq); line += ",";
-  line += String(rssi); line += ",";
-  line += String(lat, 6); line += ",";
-  line += String(lon, 6); line += ",";
-  line += String(altM, 1); line += ",";
-  line += String(accM, 1); line += ",";
-  line += ",,WIFI"; // RCOIs (empty), MfgrId (empty), Type
 
-  writeCsvLine(line);
+  // Build the row into fixed stack buffers instead of chaining Arduino
+  // String concatenation (each `+=` above used to allocate/copy/free on the
+  // heap). This runs once per scan result and can fire hundreds of times
+  // per batch in dense areas, so per-row heap churn adds up fast.
+  char safeSsid[70];  // SSID is at most 32 bytes; worst case (all quotes) doubles to 64
+  csvEscapeQuotes(ssid, safeSsid, sizeof(safeSsid));
+
+  char line[256];
+  int len = snprintf(line, sizeof(line),
+                      "%s,\"%s\",%s,%s,%d,%u,%d,%.6f,%.6f,%.1f,%.1f,,,WIFI",
+                      mac.c_str(), safeSsid, auth.c_str(), firstSeen.c_str(),
+                      channel, (unsigned)freq, rssi, lat, lon, altM, accM);
+  if (len < 0) {
+    Serial.println("[SD] appendWigleRow: encoding error, row skipped");
+    return false;
+  }
+  if ((size_t)len >= sizeof(line)) {
+    Serial.printf("[SD] appendWigleRow: row truncated (needed %d bytes, buffer %u) — check SSID\n",
+                  len, (unsigned)sizeof(line));
+  }
+
+  return writeCsvLine(line, (size_t)len);
 }
 
 // Append one WigleWifi-1.6 BLE row (Type=BLE). Mirrors appendWigleRow's filter
-// order and shares its writer. The BLE name is matched against the SSID
-// blacklist, the BDA against the MAC blacklist (Blacklist.h). Dedup is done on
+// order and shares its writer. The BLE name is matched against the network
+// whitelist, the BDA against the MAC blacklist (Blacklist.h). Dedup is done on
 // the node side (log-once forwarding), so no Core-side ring here.
 static void appendBleRow(const String& bda, const String& name, uint8_t addrType,
                          const String& firstSeen, int channel, int rssi,
@@ -819,7 +925,7 @@ static void appendBleRow(const String& bda, const String& name, uint8_t addrType
                          const String& serviceUuids, uint16_t mfgrId) {
   if (!sdOk || !logFile) return;
 
-  if (cfgBlacklistedSsid(name.c_str())) return;
+  if (cfgSsidWhitelisted(name)) return;
   if (bda.length() >= 17) {
     uint8_t bl[6];
     parseBda(bda.c_str(), bl);
@@ -838,7 +944,7 @@ static void appendBleRow(const String& bda, const String& name, uint8_t addrType
   std::string row = formatBleRow(bda.c_str(), name.c_str(), addrType,
                                  firstSeen.c_str(), channel, rssi, lat, lon,
                                  altM, accM, serviceUuids.c_str(), mfgrId);
-  writeCsvLine(String(row.c_str()));
+  writeCsvLine(row.c_str(), row.length());
 }
 
 // ================================================================
@@ -981,6 +1087,10 @@ static size_t bleConsume(std::vector<BleObservation>& out) {
 // Forward declarations needed by WDGoWars and WiGLE batch functions
 static void tftWigleUploadScreen(uint32_t done, uint32_t total, const String& filename);
 static void forceStatusFullRedraw();
+static void wdgwarsServicePendingJobs();
+static void wdgwarsDrainPendingJobs(uint32_t budgetMs);
+static bool initSD_SharedSPI();
+static bool sdTryRecover();
 
 // ---- WDGoWars API key test — GET /api/me ----
 static bool wdgwarsTestKey() {
@@ -1034,25 +1144,44 @@ static bool uploadFileToWdgwars(const String& path) {
   if (WiFi.status() != WL_CONNECTED) return false;
   if (cfg.wdgwarsApiKey.length() < 8) return false;
   digitalWrite(PINS.tft_cs, HIGH);
-  if (!SD.exists(path)) return false;
+  if (!SD.exists(path)) {
+    Serial.println("[WDGWars] File does not exist -- attempting SD recovery");
+    if (!sdTryRecover() || !SD.exists(path)) {
+      Serial.println("[WDGWars] File does not exist");
+      return false;
+    }
+    Serial.println("[WDGWars] SD recovered -- file found");
+  }
 
   File f = SD.open(path, FILE_READ);
-  if (!f) return false;
+  if (!f) {
+    Serial.println("[WDGWars] Failed to open file -- attempting SD recovery");
+    if (sdTryRecover()) f = SD.open(path, FILE_READ);
+  }
+  if (!f) {
+    Serial.println("[WDGWars] Failed to open file");
+    return false;
+  }
 
   String boundary = "----Piglet-WDGWARS-BOUNDARY";
   String filename = pathBasename(path);
   String pre = "--"+boundary+"\r\nContent-Disposition: form-data; name=\"file\"; filename=\""+filename+"\"\r\nContent-Type: text/csv\r\n\r\n";
   String post = "\r\n--"+boundary+"--\r\n";
-  uint32_t contentLen = (uint32_t)pre.length()+(uint32_t)f.size()+(uint32_t)post.length();
+  uint32_t fileSize = f.size();
+  uint32_t contentLen = (uint32_t)pre.length()+fileSize+(uint32_t)post.length();
+  Serial.printf("[WDGWars] File size: %.2f MB (%u bytes)\n", fileSize / (1024.0 * 1024.0), (unsigned)fileSize);
 
   WiFiClientSecure client;
   client.setInsecure(); client.setTimeout(25000);
   bool connected = false;
   for (int att=1; att<=3; att++) {
+    Serial.printf("[WDGWars] Free heap before connect (attempt %d/3): %u bytes\n",
+                  att, (unsigned)ESP.getFreeHeap());
     if (client.connect(WDGWARS_HOST, WDGWARS_PORT)) { connected=true; break; }
+    Serial.printf("[WDGWars] TLS connect failed (attempt %d/3)\n", att);
     client.stop(); delay(500); yield();
   }
-  if (!connected) { uploadLastResult = "WDGW: TLS connect fail"; f.close(); return false; }
+  if (!connected) { uploadLastResult = "WDGW: TLS connect fail"; Serial.println("[WDGWars] TLS connect failed after 3 attempts"); f.close(); return false; }
 
   client.print("POST /api/v2/upload-csv HTTP/1.0\r\n");
   client.print(String("Host: ")+WDGWARS_HOST+"\r\n");
@@ -1100,52 +1229,176 @@ static bool uploadFileToWdgwars(const String& path) {
   }
   client.stop();
   Serial.printf("[WDGWars] HTTP %d  body: %s\n", code, body.substring(0,100).c_str());
-  // V2 API: HTTP 202 Accepted — async job
+  // V2 API: HTTP 202 Accepted — file received and queued for processing.
+  // Report success immediately instead of blocking here for up to 45 s;
+  // the job result is checked later in the background (see
+  // wdgwarsServicePendingJobs() / wdgwarsDrainPendingJobs() below).
   if (code == 202) {
     int jobId = 0;
     int ji = body.indexOf("\"job_id\":");
     if (ji >= 0) jobId = body.substring(ji + 9).toInt();
     if (jobId <= 0) { uploadLastResult = "WDGW: no job_id"; return false; }
-    Serial.printf("[WDGWars] Job %d submitted, polling...\n", jobId);
-    String jobPath = String("/api/v2/upload-job/") + String(jobId);
-    for (int poll = 1; poll <= 15; poll++) {
-      delay(3000); yield();
-      WiFiClientSecure pc; pc.setInsecure(); pc.setTimeout(15000);
-      if (!pc.connect(WDGWARS_HOST, WDGWARS_PORT)) { continue; }
-      pc.print("GET " + jobPath + " HTTP/1.0\r\n");
-      pc.print(String("Host: ")+WDGWARS_HOST+"\r\n");
-      pc.print(String("X-API-Key: ")+cfg.wdgwarsApiKey+"\r\n");
-      pc.print("Connection: close\r\n\r\n");
-      uint32_t pw = millis();
-      while (!pc.available() && pc.connected() && (millis()-pw)<10000) { delay(100); yield(); }
-      if (!pc.available()) { pc.stop(); continue; }
-      pc.readStringUntil('\n');
-      String pb=""; bool pIn=false;
-      while (pc.connected()||pc.available()) {
-        String ln=pc.readStringUntil('\n'); ln.trim();
-        if (!pIn){if(ln.length()==0) pIn=true;} else{pb+=ln;if(pb.length()>512) break;}
-      }
-      pc.stop();
-      Serial.printf("[WDGWars] Poll %d: %s\n", poll, pb.substring(0,80).c_str());
-      if (pb.indexOf("\"done\"") >= 0) {
-        int imp=0; int ii=pb.indexOf("\"imported\":");
-        if (ii>=0) imp=pb.substring(ii+11).toInt();
-        uploadLastResult = "WDGW OK ("+String(imp)+" net)";
-        return true;
-      }
-      if (pb.indexOf("\"failed\"") >= 0) { uploadLastResult="WDGW: job failed"; return false; }
-    }
-    uploadLastResult = "WDGW: poll timeout"; return false;
+
+    uint32_t nowMs = millis();
+    wdgwarsPendingJobs.push_back({ jobId, filename, nowMs, nowMs });
+    uploadLastResult = "WDGW: queued (job " + String(jobId) + ")";
+    Serial.printf("[WDGWars] Job %d submitted for %s — result will be checked in background\n",
+                  jobId, filename.c_str());
+    return true;
   }
   uploadLastResult = "WDGW fail (" + String(code) + ")";
   Serial.printf("[WDGWars] Upload FAILED HTTP %d: %s\n", code, body.c_str());
   return false;
 }
 
+// ---- WDGoWars background job status check ----
+// Does the actual work of checking a single pending job: one short-lived
+// HTTPS GET, no retries. Removes the job from the queue once it resolves
+// (done/failed) or once it has been pending longer than
+// WDGWARS_JOB_MAX_AGE_MS. Returns true if it made a network attempt (or
+// gave up on an aged-out job), so callers can pace successive checks.
+static bool wdgwarsCheckOnePendingJob() {
+  if (wdgwarsPendingJobs.empty()) return false;
+  if (WiFi.status() != WL_CONNECTED) return false;
+
+  uint32_t nowMs = millis();
+
+  int idx = -1;
+  for (size_t i = 0; i < wdgwarsPendingJobs.size(); i++) {
+    if (nowMs - wdgwarsPendingJobs[i].lastCheckMs >= WDGWARS_JOB_CHECK_INTERVAL_MS) {
+      idx = (int)i;
+      break;
+    }
+  }
+  if (idx < 0) return false;
+
+  WdgwarsPendingJob job = wdgwarsPendingJobs[idx];
+
+  if (nowMs - job.queuedAtMs > WDGWARS_JOB_MAX_AGE_MS) {
+    Serial.printf("[WDGWars] Job %d (%s): giving up after %lus with no result\n",
+                  job.jobId, job.filename.c_str(),
+                  (unsigned long)(WDGWARS_JOB_MAX_AGE_MS / 1000));
+    wdgwarsPendingJobs.erase(wdgwarsPendingJobs.begin() + idx);
+    return true;
+  }
+
+  wdgwarsPendingJobs[idx].lastCheckMs = nowMs;
+
+  WiFiClientSecure pc;
+  pc.setInsecure();
+  pc.setTimeout(8000);
+  if (!pc.connect(WDGWARS_HOST, WDGWARS_PORT)) return true;
+
+  String jobPath = String("/api/v2/upload-job/") + String(job.jobId);
+  pc.print("GET " + jobPath + " HTTP/1.0\r\n");
+  pc.print(String("Host: ") + WDGWARS_HOST + "\r\n");
+  pc.print(String("X-API-Key: ") + cfg.wdgwarsApiKey + "\r\n");
+  pc.print("Connection: close\r\n\r\n");
+
+  uint32_t pw = millis();
+  while (!pc.available() && pc.connected() && (millis() - pw) < 6000) { delay(50); yield(); }
+  if (!pc.available()) { pc.stop(); return true; }
+
+  pc.readStringUntil('\n');  // skip HTTP status line
+  String pb = ""; bool pInBody = false;
+  while (pc.connected() || pc.available()) {
+    String ln = pc.readStringUntil('\n'); ln.trim();
+    if (!pInBody) { if (ln.length() == 0) pInBody = true; }
+    else { pb += ln; if (pb.length() > 512) break; }
+  }
+  pc.stop();
+
+  if (pb.indexOf("\"done\"") >= 0) {
+    int imp = 0;
+    int ii = pb.indexOf("\"imported\":");
+    if (ii >= 0) imp = pb.substring(ii + 11).toInt();
+    Serial.printf("[WDGWars] Job %d (%s) done — imported: %d\n",
+                  job.jobId, job.filename.c_str(), imp);
+    wdgwarsPendingJobs.erase(wdgwarsPendingJobs.begin() + idx);
+  } else if (pb.indexOf("\"failed\"") >= 0) {
+    Serial.printf("[WDGWars] Job %d (%s) FAILED server-side\n",
+                  job.jobId, job.filename.c_str());
+    wdgwarsPendingJobs.erase(wdgwarsPendingJobs.begin() + idx);
+  }
+  // else still "processing" — leave queued, checked again later
+
+  return true;
+}
+
+// Call periodically from loop(). Internally rate-limited so it never does
+// more than one short network round-trip per call.
+static void wdgwarsServicePendingJobs() {
+  static uint32_t lastRunMs = 0;
+  uint32_t nowMs = millis();
+  if (nowMs - lastRunMs < WDGWARS_JOB_CHECK_INTERVAL_MS) return;
+  lastRunMs = nowMs;
+  wdgwarsCheckOnePendingJob();
+}
+
+// Best-effort: keep checking pending jobs back-to-back for up to budgetMs.
+// Intended to be called right before intentionally dropping the STA
+// connection (e.g. entering mesh Core mode) so quick jobs still get
+// confirmed instead of being silently abandoned.
+static void wdgwarsDrainPendingJobs(uint32_t budgetMs) {
+  if (wdgwarsPendingJobs.empty()) return;
+
+  for (auto& j : wdgwarsPendingJobs) j.lastCheckMs = 0;
+
+  uint32_t start = millis();
+  while (!wdgwarsPendingJobs.empty() && (millis() - start) < budgetMs) {
+    if (!wdgwarsCheckOnePendingJob()) break;  // WiFi down or nothing due yet
+    delay(200);
+    yield();
+  }
+
+  if (!wdgwarsPendingJobs.empty()) {
+    Serial.printf("[WDGWars] %u job(s) still pending — will not be confirmed (STA disconnecting)\n",
+                  (unsigned)wdgwarsPendingJobs.size());
+  }
+}
+
+// ---- SD bus recovery ----
+// After sustained heavy SD I/O (large batch uploads at high SPI clock), the
+// SD/SPI bus can wedge, causing SD.exists()/SD.open() to fail even though
+// the underlying file is intact on the card. Re-running the full boot-time
+// init dance (initSD_SharedSPI) usually clears it, since it already handles
+// this board's shared TFT/SD SPI bus quirks. Rate-limited so a genuinely
+// dead card doesn't get hammered with a remount attempt on every file.
+static uint32_t sdLastRecoverMs = 0;
+static bool sdTryRecover() {
+  uint32_t now = millis();
+  if (now - sdLastRecoverMs < 4000) return false;
+  sdLastRecoverMs = now;
+
+  Serial.println("[SD] Attempting SD bus recovery (full re-init)...");
+  bool ok = initSD_SharedSPI();
+  sdOk = ok;
+  Serial.printf("[SD] Recovery %s\n", ok ? "OK" : "FAILED");
+  return ok;
+}
+
 // ---- Empty-file guard: true if file has any data beyond the 2 header lines ----
-static bool csvHasDataRows(const String& path) {
+// `outSize` (optional) receives the file's byte size for diagnostic logging.
+//
+// IMPORTANT: if the file can't even be opened, this returns true ("assume it
+// has data") rather than false. Callers only delete a file when this returns
+// false, so a transient SD/SPI error must never look identical to "verified
+// empty" -- that conflation previously caused real, non-empty files to be
+// deleted en masse whenever the SD card hit a rough patch mid-session.
+static bool csvHasDataRows(const String& path, uint32_t* outSize = nullptr) {
+  if (outSize) *outSize = 0;
   File f = SD.open(path, FILE_READ);
-  if (!f) return false;
+  if (!f) {
+    Serial.printf("[SD] csvHasDataRows: could not open %s -- attempting SD recovery\n",
+                  pathBasename(path).c_str());
+    if (sdTryRecover()) f = SD.open(path, FILE_READ);
+  }
+  if (!f) {
+    Serial.printf("[SD] csvHasDataRows: could not open %s -- assuming it HAS data (not deleting)\n",
+                  pathBasename(path).c_str());
+    return true;
+  }
+  if (outSize) *outSize = f.size();
   for (int i=0; i<2; i++) { if(!f.available()){f.close();return false;} f.readStringUntil('\n'); }
   bool hasData = f.available()>0;
   f.close();
@@ -1181,7 +1434,16 @@ static uint32_t uploadAllCsvsToWdgwars() {
   for(size_t i=0;i<paths.size();i++){
     uploadCurrentFile=paths[i];
     tftWigleUploadScreen(uploadDoneFiles,uploadTotalFiles,pathBasename(uploadCurrentFile));
-    if(!csvHasDataRows(paths[i])){Serial.printf("[UPLOAD] Empty CSV, deleting: %s\n",pathBasename(paths[i]).c_str());SD.remove(paths[i]);uploadDoneFiles++;continue;}
+    Serial.printf("[UPLOAD] File %u/%u: %s (heap free: %u bytes)\n",
+                  (unsigned)(i + 1), (unsigned)paths.size(),
+                  pathBasename(paths[i]).c_str(), (unsigned)ESP.getFreeHeap());
+    { uint32_t emptySz = 0;
+      if(!csvHasDataRows(paths[i], &emptySz)){
+        Serial.printf("[UPLOAD] Empty CSV (%u bytes), deleting: %s\n", (unsigned)emptySz, pathBasename(paths[i]).c_str());
+        if (!SD.remove(paths[i])) Serial.printf("[UPLOAD] WARNING: SD.remove failed for %s -- file left in place\n", pathBasename(paths[i]).c_str());
+        uploadDoneFiles++;continue;
+      }
+    }
     bool ok=uploadFileToWdgwars(paths[i]);
     if(ok){okCount++;moveToUploaded(paths[i]);}else{uploadFailedFiles++;}
     uploadDoneFiles++;
@@ -1198,7 +1460,14 @@ static uint32_t uploadAllCsvsToWdgwars() {
 static bool moveToUploaded(const String& srcPath) {
   if (!sdOk) return false;
   digitalWrite(PINS.tft_cs, HIGH);
-  if (!SD.exists(srcPath)) return false;
+  if (!SD.exists(srcPath)) {
+    Serial.println("[SD] moveToUploaded: source missing, attempting recovery");
+    if (!sdTryRecover() || !SD.exists(srcPath)) {
+      Serial.println("[SD] moveToUploaded: source missing");
+      return false;
+    }
+    Serial.println("[SD] moveToUploaded: SD recovered, source found");
+  }
   if (!SD.exists("/uploaded")) SD.mkdir("/uploaded");
 
   String dstPath = String("/uploaded/") + pathBasename(srcPath);
@@ -1259,20 +1528,34 @@ static bool uploadFileToWigle(const String& path) {
   if (cfg.wigleBasicToken.length() < 8) { uploadLastResult = "No token set"; return false; }
 
   digitalWrite(PINS.tft_cs, HIGH);
-  if (!SD.exists(path)) { uploadLastResult = "File missing"; return false; }
+  if (!SD.exists(path)) {
+    Serial.println("[WiGLE] File missing -- attempting SD recovery");
+    if (!sdTryRecover() || !SD.exists(path)) {
+      uploadLastResult = "File missing";
+      return false;
+    }
+    Serial.println("[WiGLE] SD recovered -- file found");
+  }
 
   File f = SD.open(path, FILE_READ);
+  if (!f) {
+    Serial.println("[WiGLE] Failed to open file -- attempting SD recovery");
+    if (sdTryRecover()) f = SD.open(path, FILE_READ);
+  }
   if (!f) { uploadLastResult = "Open fail"; return false; }
 
   String boundary = "----Piglet-WARDRIVE-BOUNDARY";
   String filename = pathBasename(path);
   String pre = "--" + boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"" + filename + "\"\r\nContent-Type: text/csv\r\n\r\n";
   String post = "\r\n--" + boundary + "--\r\n";
-  uint32_t contentLen = (uint32_t)pre.length() + (uint32_t)f.size() + (uint32_t)post.length();
+  uint32_t fileSize = f.size();
+  uint32_t contentLen = (uint32_t)pre.length() + fileSize + (uint32_t)post.length();
+  Serial.printf("[WiGLE] File size: %.2f MB (%u bytes)\n", fileSize / (1024.0 * 1024.0), (unsigned)fileSize);
 
   WiFiClientSecure client;
   client.setInsecure();
   client.setTimeout(25000);
+  Serial.printf("[WiGLE] Free heap before connect: %u bytes\n", (unsigned)ESP.getFreeHeap());
   if (!client.connect(WIGLE_HOST, WIGLE_PORT)) { uploadLastResult = "TLS connect fail"; f.close(); return false; }
 
   client.print(String("POST /api/v2/file/upload HTTP/1.0\r\nHost: ") + WIGLE_HOST +
@@ -1281,9 +1564,29 @@ static bool uploadFileToWigle(const String& path) {
                "\r\nContent-Length: " + String(contentLen) + "\r\nConnection: close\r\n\r\n");
   client.print(pre);
 
+  // Stream the file, tracking actual bytes sent so a short/failed SD read
+  // (e.g. SD card under stress) is detected and aborted cleanly instead of
+  // silently sending a body shorter than the Content-Length already sent.
+  uint32_t fileSent = 0;
   uint8_t buf[1024];
-  while (true) { int n = f.read(buf, sizeof(buf)); if (n <= 0) break; client.write(buf, n); delay(0); }
+  while (true) {
+    int n = f.read(buf, sizeof(buf));
+    if (n <= 0) break;
+    size_t w = client.write(buf, n);
+    fileSent += (uint32_t)w;
+    if (w != (size_t)n) break;
+    delay(0);
+  }
   f.close();
+
+  if (fileSent != fileSize) {
+    client.stop();
+    uploadLastResult = "Read/write error (body short)";
+    Serial.printf("[WiGLE] Body incomplete: sent %u of %u bytes -- aborting\n",
+                  (unsigned)fileSent, (unsigned)fileSize);
+    return false;
+  }
+
   client.print(post);
 
   String status = client.readStringUntil('\n'); status.trim();
@@ -1298,6 +1601,7 @@ static bool uploadFileToWigle(const String& path) {
 
   if (code == 200) { uploadLastResult = "Uploaded OK (200)"; return true; }
   uploadLastResult = "Upload failed (" + String(code) + ")";
+  Serial.printf("[WiGLE] Upload FAILED HTTP %d\n", code);
   return false;
 }
 
@@ -1356,13 +1660,21 @@ static uint32_t uploadAllCsvsToWigle(int maxFiles = -1) {
   uint32_t okCount = 0;
   for (size_t i = 0; i < paths.size(); i++) {
     uploadCurrentFile = paths[i];
+    Serial.printf("[UPLOAD] File %u/%u: %s (heap free: %u bytes)\n",
+                  (unsigned)(i + 1), (unsigned)paths.size(),
+                  pathBasename(paths[i]).c_str(), (unsigned)ESP.getFreeHeap());
 
     // Skip and delete header-only files
-    if (!csvHasDataRows(paths[i])) {
-      Serial.printf("[UPLOAD] Empty CSV, deleting: %s\n", pathBasename(paths[i]).c_str());
-      SD.remove(paths[i]);
-      uploadDoneFiles++;
-      continue;
+    {
+      uint32_t emptySz = 0;
+      if (!csvHasDataRows(paths[i], &emptySz)) {
+        Serial.printf("[UPLOAD] Empty CSV (%u bytes), deleting: %s\n", (unsigned)emptySz, pathBasename(paths[i]).c_str());
+        if (!SD.remove(paths[i])) {
+          Serial.printf("[UPLOAD] WARNING: SD.remove failed for %s -- file left in place\n", pathBasename(paths[i]).c_str());
+        }
+        uploadDoneFiles++;
+        continue;
+      }
     }
 
     // Step 1: WDGoWars first (if configured)
@@ -2161,6 +2473,25 @@ static const uint32_t NODE_SCAN_DWELL_MS  = 80;    // ms per channel (JCMK CHANN
 static const uint32_t NODE_ADMIN_WIN_MS   = 500;   // ch-6 window after each scan cycle
 #define JCMK_TEXT_MAX 200
 
+// ---- Piglet-to-Piglet identification + transmit-slot scheduling ----
+// A short marker carried in the otherwise-always-empty text/len fields of the
+// existing CORE_REQUEST/CORE_REPLY/HEARTBEAT messages. Neither real JCMK
+// hardware nor Biscuit nodes look at this payload, so it's fully backward
+// compatible; it only ever activates the new scheduling path when BOTH sides
+// of a pairing are confirmed to be genuine Piglet devices.
+static const char*   PIGLET_MARKER     = "PIGLET1";
+static const uint8_t PIGLET_MARKER_LEN = 7;
+
+// Deterministic transmit-slot width for Piglet-to-Piglet nodes. Each
+// confirmed-Piglet node gets an exclusive [slotIndex*SLOT_MS, +SLOT_MS) window
+// within a repeating cycle (cycle length = SLOT_MS * active-Piglet-node-count),
+// so scan results are sent without colliding with other nodes' transmissions.
+static const uint32_t JCMK_SLOT_MS = 200;
+
+// If a Node hasn't heard anything from its Core in this long, assume it's gone
+// and return to searching (mirrors Biscuit's own CORE_TIMEOUT_MS behavior).
+static const uint32_t JCMK_CORE_TIMEOUT_MS = 30000;
+
 enum JcmkMsgType : uint8_t {
   JCMK_MSG_CORE_REQUEST = 1,
   JCMK_MSG_CORE_REPLY   = 2,
@@ -2226,7 +2557,14 @@ static uint8_t  jcmkAssignVer   = 0;
 static uint8_t  jcmkRole        = NODE_ROLE_BOTH;  // task assigned by Core (wifi/ble/both)
 static uint32_t jcmkNetworksFound = 0;  // raw networks seen each session
 static uint32_t jcmkSentCount   = 0;
+static uint32_t jcmkSendFailCount = 0;
 static uint32_t jcmkHbCounter   = 0;
+// Separate, always-incrementing counter for TEXT (scan-result) messages --
+// see the comment in the main Piglet firmware's MeshNode.cpp for why reusing
+// jcmkHbCounter here caused every TEXT message in a cycle to share an
+// identical, stale counter value (which can look like a duplicate to a Core
+// that dedupes by (sender, counter), silently dropping all of them).
+static uint32_t jcmkTextCounter = 0;
 static uint32_t jcmkLastHbMs    = 0;
 static uint32_t jcmkLastReqMs   = 0;
 static uint32_t jcmkReqInterval = JCMK_REQ_INIT_MS;
@@ -2238,8 +2576,47 @@ static bool     nodeScanAdminWin = false;
 static uint32_t nodeScanAdminMs  = 0;
 
 // Pending core-found event — set from ESP-Now callback, consumed in loop
-static volatile bool  jcmkCoreFoundPending = false;
-static uint8_t        jcmkCoreMacPending[6] = {0};
+static volatile bool  jcmkCoreFoundPending    = false;
+static uint8_t        jcmkCoreMacPending[6]   = {0};
+static volatile bool  jcmkCoreIsPigletPending = false;
+static volatile bool  biscuitPlainReplyPending = false;
+static uint8_t biscuitChannels[JCMK_NUM_CHANNELS + 2];
+static volatile uint8_t biscuitChannelCount = 0;
+
+// Piglet-to-Piglet transmit-slot state (only meaningful when jcmkCoreIsPiglet)
+static bool     jcmkCoreIsPiglet   = false;
+static uint8_t  jcmkSlotIndex      = 0;
+static uint8_t  jcmkSlotCount      = 1;
+static uint32_t jcmkCycleEpochMs   = 0;
+static uint32_t jcmkCoreLastSeenMs = 0;  // for JCMK_CORE_TIMEOUT_MS detection
+
+// Ring buffer of scan-result lines awaiting this node's transmit slot.
+// Scanning (nodeDoScanTick) keeps running at full pace regardless of buffer
+// state; only sending already-found results is deferred to the slot window.
+#define JCMK_PENDING_MAX 64
+struct JcmkPendingLine { char text[96]; };
+static JcmkPendingLine jcmkPendingBuf[JCMK_PENDING_MAX];
+static uint8_t         jcmkPendingHead = 0, jcmkPendingTail = 0;
+
+static bool jcmkPendingEmpty() { return jcmkPendingHead == jcmkPendingTail; }
+
+static bool jcmkPendingPush(const String& line) {
+  uint8_t next = (jcmkPendingTail + 1) % JCMK_PENDING_MAX;
+  if (next == jcmkPendingHead) return false;  // full — drop rather than block scanning
+  size_t n = line.length();
+  if (n >= sizeof(jcmkPendingBuf[0].text)) n = sizeof(jcmkPendingBuf[0].text) - 1;
+  memcpy(jcmkPendingBuf[jcmkPendingTail].text, line.c_str(), n);
+  jcmkPendingBuf[jcmkPendingTail].text[n] = '\0';
+  jcmkPendingTail = next;
+  return true;
+}
+
+static bool jcmkPendingPop(String& out) {
+  if (jcmkPendingEmpty()) return false;
+  out = jcmkPendingBuf[jcmkPendingHead].text;
+  jcmkPendingHead = (jcmkPendingHead + 1) % JCMK_PENDING_MAX;
+  return true;
+}
 
 // ---- Core mode state ----
 #define CORE_MAX_NODES 12
@@ -2251,6 +2628,8 @@ struct CoreNodeInfo {
   uint32_t recordsRx;
   bool     isBiscuit;  // true = Biscuit Node protocol (requires full-size 212-byte packets)
   uint8_t  role;       // NodeRole (wifi/ble/both) resolved from config at join — OLED glyph
+  bool     isPiglet;   // true = confirmed genuine Piglet node (via marker handshake)
+  uint8_t  slotIndex;  // this node's transmit slot among other Piglet nodes (valid when isPiglet)
 };
 static bool         meshCoreActive  = false;
 static uint32_t     coreRecordsRx   = 0;
@@ -2259,12 +2638,14 @@ static CoreNodeInfo coreNodes[CORE_MAX_NODES] = {};
 static uint8_t      coreAssignVer   = 0;
 static uint32_t     coreLastHbMs    = 0;
 static uint32_t     coreHbCounter   = 0;
+static volatile bool corePigletUpgraded = false;  // set in RX callback; see coreModeTick
+static uint8_t      corePigletSlotCount = 0;  // active Piglet-confirmed node count; recomputed in coreReassignChannels()
 static const uint32_t CORE_HB_MS         = 5000;
 static const uint32_t CORE_NODE_TIMEOUT  = 90000;  // 90 s — generous for many-node ESP-Now collisions
 
 #define CORE_REQ_QUEUE  16
 #define CORE_TEXT_QUEUE 192  // sized for burst from 12 nodes x ~15 networks each
-struct CorReqSlot  { uint8_t mac[6]; bool isBiscuit; };
+struct CorReqSlot  { uint8_t mac[6]; bool isBiscuit; bool isPiglet; };
 struct CorTextSlot { char    line[JCMK_TEXT_MAX + 1]; };
 static CorReqSlot         coreReqBuf[CORE_REQ_QUEUE];
 static volatile uint8_t   coreReqHead = 0, coreReqTail = 0;
@@ -2287,6 +2668,22 @@ static void jcmkSetChannel(uint8_t ch) {
   esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
 }
 
+// ESP-Now send-status callback -- the only way to learn whether esp_now_send()
+// actually made it onto the air. esp_now_send() itself only reports whether the
+// driver *accepted* the request, not whether the frame was transmitted; a
+// counter that only tracks calls made (like jcmkSentCount) can look perfectly
+// healthy locally while every frame is silently failing at the radio layer.
+static void jcmkOnSent(const esp_now_send_info_t* txInfo, esp_now_send_status_t status) {
+  if (status != ESP_NOW_SEND_SUCCESS) {
+    jcmkSendFailCount++;
+    if (txInfo && txInfo->des_addr) {
+      const uint8_t* d = txInfo->des_addr;
+      Serial.printf("[MESH] Send FAILED (no ACK) to %02X:%02X:%02X:%02X:%02X:%02X\n",
+        d[0], d[1], d[2], d[3], d[4], d[5]);
+    }
+  }
+}
+
 static bool jcmkAddPeer(const uint8_t* mac) {
   if (esp_now_is_peer_exist(mac)) esp_now_del_peer(mac);
   esp_now_peer_info_t peer = {};
@@ -2305,7 +2702,11 @@ static void jcmkSendCoreRequest() {
   memcpy(msg.magic, JCMK_MAGIC, 4);
   msg.type    = JCMK_MSG_CORE_REQUEST;
   msg.counter = 0;
-  msg.len     = 0;
+  // Marker identifies this as a genuine Piglet node to a Piglet Core; real
+  // JCMK hardware and Biscuit Cores simply ignore this payload.
+  msg.len     = PIGLET_MARKER_LEN;
+  memcpy(msg.text, PIGLET_MARKER, PIGLET_MARKER_LEN);
+  msg.text[PIGLET_MARKER_LEN] = '\0';
   esp_now_send(JCMK_BCAST, (uint8_t*)&msg, sizeof(msg));
 }
 
@@ -2314,18 +2715,38 @@ static void jcmkSendHeartbeat() {
   memcpy(msg.magic, JCMK_MAGIC, 4);
   msg.type    = JCMK_MSG_HEARTBEAT;
   msg.counter = ++jcmkHbCounter;
-  msg.len     = 0;
-  esp_now_send(JCMK_BCAST, (uint8_t*)&msg, sizeof(msg));
+  // Carry the marker here too so a Core can learn isPiglet even if it first
+  // (re)discovers this node via a heartbeat rather than a fresh CORE_REQUEST.
+  msg.len     = PIGLET_MARKER_LEN;
+  memcpy(msg.text, PIGLET_MARKER, PIGLET_MARKER_LEN);
+  msg.text[PIGLET_MARKER_LEN] = '\0';
+  // Unicast only for a confirmed Piglet-to-Piglet pairing, where we control
+  // peer registration on both ends and gain real link-layer retry/ACK.
+  // Broadcast for everything else (real JCMK hardware / Biscuit): field
+  // testing against real Biscuit hardware showed unicast frames getting a
+  // 100% "no ACK" failure rate even though esp_now_send() itself always
+  // accepted them -- i.e. the Biscuit's ESP-Now stack doesn't ack unicast
+  // from a sender it hasn't itself registered as a peer. Broadcast frames
+  // don't require the receiver to have the sender peered at all, which is
+  // exactly why the discovery handshake (also broadcast) works fine.
+  const uint8_t* dest = jcmkCoreIsPiglet ? jcmkCoreMac : JCMK_BCAST;
+  esp_err_t err = esp_now_send(dest, (uint8_t*)&msg, sizeof(msg));
+  if (err != ESP_OK) {
+    uint8_t pri; wifi_second_chan_t sec; esp_wifi_get_channel(&pri, &sec);
+    Serial.printf("[MESH] HEARTBEAT send() rejected: err=%d ch=%d dest=%02X:%02X:%02X:%02X:%02X:%02X\n",
+      (int)err, pri, dest[0], dest[1], dest[2], dest[3], dest[4], dest[5]);
+  }
 }
 
 #if PIGLET_HAS_BLE
 // Forward one observation to the Core as a 212-byte type-6 frame. Legacy and
 // third-party Cores dispatch on type with no default case, so they accept the
-// length and silently drop it (docs/PROTOCOL.md).
+// length and silently drop it (docs/PROTOCOL.md). Same destination rule as
+// jcmkSendText(): unicast only to a confirmed Piglet Core, broadcast otherwise.
 static void jcmkSendBleObs(const BleObservation& o) {
   jcmk_ble_obs_msg_t msg;
-  jcmkBleBuild(msg, o, ++jcmkHbCounter);
-  const uint8_t* dst = jcmkHaveCore ? jcmkCoreMac : JCMK_BCAST;
+  jcmkBleBuild(msg, o, ++jcmkTextCounter);
+  const uint8_t* dst = jcmkCoreIsPiglet ? jcmkCoreMac : JCMK_BCAST;
   esp_now_send(dst, (uint8_t*)&msg, sizeof(msg));
   bleSentCount++;
 }
@@ -2335,13 +2756,101 @@ static void jcmkSendText(const String& s) {
   jcmk_text_msg_t msg = {};
   memcpy(msg.magic, JCMK_MAGIC, 4);
   msg.type    = JCMK_MSG_TEXT;
-  msg.counter = jcmkHbCounter;
+  msg.counter = ++jcmkTextCounter;
   uint16_t slen = (uint16_t)((s.length() < JCMK_TEXT_MAX) ? s.length() : JCMK_TEXT_MAX);
   msg.len = slen;
   memcpy(msg.text, s.c_str(), slen);
   msg.text[slen] = '\0';
   // Always send full struct size — Biscuit Pro drops variable-length packets < 212 bytes.
-  esp_now_send(JCMK_BCAST, (uint8_t*)&msg, sizeof(msg));
+  // Unicast only for confirmed Piglet-to-Piglet pairings (see jcmkSendHeartbeat
+  // comment above for why broadcast is required for real JCMK/Biscuit hardware).
+  const uint8_t* dest = jcmkCoreIsPiglet ? jcmkCoreMac : JCMK_BCAST;
+  esp_err_t err = esp_now_send(dest, (uint8_t*)&msg, sizeof(msg));
+  if (err != ESP_OK) {
+    uint8_t pri; wifi_second_chan_t sec; esp_wifi_get_channel(&pri, &sec);
+    Serial.printf("[MESH] TEXT send() rejected: err=%d ch=%d dest=%02X:%02X:%02X:%02X:%02X:%02X\n",
+      (int)err, pri, dest[0], dest[1], dest[2], dest[3], dest[4], dest[5]);
+  }
+}
+
+// Generic Biscuit protocol-control reply, always unicast to the Core. Used
+// for the type=15 (admin ack) and type=11 (config ack) handshake messages a
+// plain-reply Biscuit Core expects during node registration.
+static void biscuitSendControl(uint8_t type, uint32_t counter = 0, const char* text = nullptr) {
+  jcmk_text_msg_t msg = {};
+  memcpy(msg.magic, JCMK_MAGIC, 4);
+  msg.type = type;
+  msg.counter = counter;
+  if (text) {
+    msg.len = strlen(text);
+    memcpy(msg.text, text, msg.len);
+  }
+  esp_now_send(jcmkCoreMac, (uint8_t*)&msg, sizeof(msg));
+}
+
+// True if a received jcmk_text_msg_t carries the Piglet identification marker.
+// `len` is the raw ESP-Now payload length (as delivered to the recv callback).
+static bool jcmkHasPigletMarker(const void* data, int len) {
+  if (len < (int)sizeof(jcmk_text_msg_t)) return false;
+  const jcmk_text_msg_t* tm = (const jcmk_text_msg_t*)data;
+  if (tm->len < PIGLET_MARKER_LEN) return false;
+  return memcmp(tm->text, PIGLET_MARKER, PIGLET_MARKER_LEN) == 0;
+}
+
+// True if a received CORE_REPLY indicates a Biscuit Core running in
+// unencrypted-reply mode (carries "encrypt=0" somewhere in its text field).
+static bool biscuitHasPlainReply(const void* data, int len) {
+  if (len < (int)sizeof(jcmk_text_msg_t)) return false;
+  const jcmk_text_msg_t* msg = (const jcmk_text_msg_t*)data;
+  size_t n = msg->len < JCMK_TEXT_MAX ? msg->len : JCMK_TEXT_MAX;
+  for (size_t i = 0; i + 9 <= n; i++) {
+    if (memcmp(msg->text + i, "encrypt=0", 9) == 0) return true;
+  }
+  return false;
+}
+
+// Parses a Biscuit "channels=1,2,...;dwell=N" config message into
+// biscuitChannels[]/biscuitChannelCount, restarting the scan cycle from the
+// new list. Only used for plain-reply Biscuit pairings.
+// Takes the raw ESP-Now payload (like jcmkHasPigletMarker/biscuitHasPlainReply
+// above) rather than a jcmk_text_msg_t* parameter -- the Arduino .ino sketch
+// preprocessor auto-generates function prototypes near the top of the file,
+// before the jcmk_text_msg_t typedef is defined further down, which breaks
+// compilation for any top-level function taking that type directly.
+static void biscuitSetChannels(const void* data, int len) {
+  if (len < (int)sizeof(jcmk_text_msg_t)) { biscuitChannelCount = 0; return; }
+  const jcmk_text_msg_t* msg = (const jcmk_text_msg_t*)data;
+  if (msg->len < 9 || msg->len > JCMK_TEXT_MAX || memcmp(msg->text, "channels=", 9)) {
+    biscuitChannelCount = 0;
+    return;
+  }
+  char text[JCMK_TEXT_MAX + 1];
+  memcpy(text, msg->text, msg->len);
+  text[msg->len] = '\0';
+  char* end = strchr(text, ';');
+  if (end) *end = '\0';
+  uint8_t channels[JCMK_NUM_CHANNELS + 2];
+  uint8_t count = 0;
+  for (char* token = text + 9; *token && count < JCMK_NUM_CHANNELS + 2;) {
+    char* next;
+    long channel = strtol(token, &next, 10);
+    if (next == token || channel < 1 || channel > 255 || (*next && *next != ',')) {
+      count = 0;
+      break;
+    }
+    if (channel == 104 || channel == 108) {
+      channels[count++] = (uint8_t)channel;
+    } else {
+      for (uint8_t i = 0; i < JCMK_NUM_CHANNELS; i++) {
+        if (JCMK_CHANNELS[i] == channel) { channels[count++] = (uint8_t)channel; break; }
+      }
+    }
+    if (!*next) break;
+    token = next + 1;
+  }
+  memcpy(biscuitChannels, channels, count);
+  biscuitChannelCount = count;
+  nodeScanChOffset = 0;
 }
 
 // ---- Core forward decls (used inside jcmkOnRecv callback) ----
@@ -2353,7 +2862,11 @@ static void coreSendReply(const uint8_t* mac) {
   memcpy(msg.magic, JCMK_MAGIC, 4);
   msg.type    = JCMK_MSG_CORE_REPLY;
   msg.counter = 0;
-  msg.len     = 0;
+  // Marker tells a Piglet node that this Core is also a genuine Piglet, so it
+  // can safely switch to slot-scheduled transmit; ignored by third-party nodes.
+  msg.len     = PIGLET_MARKER_LEN;
+  memcpy(msg.text, PIGLET_MARKER, PIGLET_MARKER_LEN);
+  msg.text[PIGLET_MARKER_LEN] = '\0';
   esp_now_send(mac, (uint8_t*)&msg, sizeof(msg));
 }
 
@@ -2425,6 +2938,7 @@ static void jcmkOnRecv(const esp_now_recv_info_t* info,
       if (next != coreReqHead) {
         memcpy(coreReqBuf[coreReqTail].mac, info->src_addr, 6);
         coreReqBuf[coreReqTail].isBiscuit = (len >= (int)sizeof(jcmk_text_msg_t));
+        coreReqBuf[coreReqTail].isPiglet  = jcmkHasPigletMarker(data, len);
         coreReqTail = next;
       }
     } else if (type == JCMK_MSG_TEXT && len >= 11) {
@@ -2451,6 +2965,9 @@ static void jcmkOnRecv(const esp_now_recv_info_t* info,
           if (nxt != coreReqHead) {
             memcpy(coreReqBuf[coreReqTail].mac, info->src_addr, 6);
             coreReqBuf[coreReqTail].isBiscuit = (len >= (int)sizeof(jcmk_text_msg_t));
+            // TEXT carries scan-line data, not the marker -- conservatively
+            // treat as non-Piglet until the node's next heartbeat.
+            coreReqBuf[coreReqTail].isPiglet = false;
             coreReqTail = nxt;
           }
         }
@@ -2461,6 +2978,13 @@ static void jcmkOnRecv(const esp_now_recv_info_t* info,
       for (uint8_t i = 0; i < CORE_MAX_NODES; i++) {
         if (coreNodes[i].active && memcmp(coreNodes[i].mac, info->src_addr, 6) == 0) {
           coreNodes[i].lastHbMs = millis();
+          // A node first registered from a TEXT/BLE frame (no marker) is
+          // confirmed here; coreModeTick then re-sends assignments so it gets
+          // the binary admin frame with its slot and role.
+          if (!coreNodes[i].isPiglet && jcmkHasPigletMarker(data, len)) {
+            coreNodes[i].isPiglet = true;
+            corePigletUpgraded = true;
+          }
           found = true; break;
         }
       }
@@ -2469,6 +2993,7 @@ static void jcmkOnRecv(const esp_now_recv_info_t* info,
         if (nxt != coreReqHead) {
           memcpy(coreReqBuf[coreReqTail].mac, info->src_addr, 6);
           coreReqBuf[coreReqTail].isBiscuit = (len >= (int)sizeof(jcmk_text_msg_t));
+          coreReqBuf[coreReqTail].isPiglet  = jcmkHasPigletMarker(data, len);
           coreReqTail = nxt;
         }
       }
@@ -2499,6 +3024,7 @@ static void jcmkOnRecv(const esp_now_recv_info_t* info,
         if (nxt != coreReqHead) {
           memcpy(coreReqBuf[coreReqTail].mac, info->src_addr, 6);
           coreReqBuf[coreReqTail].isBiscuit = false;
+          coreReqBuf[coreReqTail].isPiglet  = false;  // confirmed on its next heartbeat
           coreReqTail = nxt;
         }
       }
@@ -2506,42 +3032,42 @@ static void jcmkOnRecv(const esp_now_recv_info_t* info,
   } else {
     if (type == JCMK_MSG_CORE_REPLY && !jcmkHaveCore && !jcmkCoreFoundPending) {
       memcpy(jcmkCoreMacPending, info->src_addr, 6);
+      jcmkCoreIsPigletPending = jcmkHasPigletMarker(data, len);
+      biscuitPlainReplyPending = biscuitHasPlainReply(data, len);
       jcmkCoreFoundPending = true;
-    } else if (type == JCMK_MSG_ADMIN && len >= JCMK_ADMIN_LEGACY_LEN &&
-               len <= (int)sizeof(jcmk_admin_msg_t)) {
-      // Base guard is the legacy (pre-role) struct size so a 10-byte admin from
-      // an old/3rd-party Core still assigns channels. Read role only if present.
-      //
-      // The UPPER bound matters: Biscuit-style Cores also send type 5 as a
-      // full-size (212-byte) jcmk_text_msg_t role frame whose text[0] lands
-      // exactly on this struct's `role` byte — and text[0] is 1, which is
-      // NODE_ROLE_WIFI. Without the bound that frame is misread as an admin
-      // frame, silently pinning the node to Wi-Fi-only and assigning garbage
-      // channels from the counter/len bytes. The real channel + role for that
-      // flavour of Core arrive in the type-10 handler below.
-      const jcmk_admin_msg_t* adm = (const jcmk_admin_msg_t*)data;
-      if (adm->assignment_version != jcmkAssignVer) {
-        jcmkAssignVer = adm->assignment_version;
-        jcmkStartIdx  = adm->start_channel_idx;
-        jcmkEndIdx    = adm->end_channel_idx;
-      }
-      if (len >= (int)sizeof(jcmk_admin_msg_t))
-        jcmkRole = adm->role;   // applied unconditionally (idempotent)
-    } else if (type == 10 && len >= 11) {
+    } else if (type == JCMK_MSG_HEARTBEAT && jcmkHaveCore
+               && memcmp(info->src_addr, jcmkCoreMac, 6) == 0) {
+      // Core's periodic broadcast: liveness signal for timeout detection, and
+      // (for Piglet pairings) the shared timing anchor for slot scheduling.
+      jcmkCoreLastSeenMs = millis();
+      if (jcmkCoreIsPiglet) jcmkCycleEpochMs = millis();
+    } else if (jcmkHaveCore && memcmp(info->src_addr, jcmkCoreMac, 6) == 0
+               && len >= (int)sizeof(jcmk_text_msg_t) && type == JCMK_MSG_ADMIN) {
+      // Plain-reply Biscuit admin handshake step: ack with type=15, echoing
+      // back the first text byte (or low byte of counter as a fallback).
+      const jcmk_text_msg_t* msg = (const jcmk_text_msg_t*)data;
+      jcmkCoreLastSeenMs = millis();
+      biscuitSendControl(15, msg->len ? (uint8_t)msg->text[0] : msg->counter & 0xFF);
+    } else if (jcmkHaveCore && memcmp(info->src_addr, jcmkCoreMac, 6) == 0
+               && len >= (int)sizeof(jcmk_text_msg_t) && type == 10) {
       // ---- Biscuit MSG_CONFIG_UPDATE (type 10) ----
+      // Parse the assignment, then ack with type=11 (plain-reply handshake).
       // A Piglet Core sizes nodes by their CORE_REQUEST: this sketch sends a
       // full-size (212-byte) request, so every Piglet Core classifies it as a
       // Biscuit node and drives it down this path instead of the binary admin
       // frame above. Without this handler the dongle got no channel range and
       // no role. Payload: jcmk_text_msg_t, text = "channels=1,2,..;dwell=N;role=X".
       // Mirrors the type-10 handler in PigletNode.ino.
+      jcmkCoreLastSeenMs = millis();
       const jcmk_text_msg_t* tm = (const jcmk_text_msg_t*)data;
       uint16_t slen = (tm->len < JCMK_TEXT_MAX) ? tm->len : JCMK_TEXT_MAX;
       char buf[JCMK_TEXT_MAX + 1];
       memcpy(buf, tm->text, slen);
       buf[slen] = '\0';
 
-      const char* chStart = strstr(buf, "channels=");
+      // A plain-reply Biscuit Core assigns an explicit channel list instead.
+      if (biscuitPlainReplyPending) biscuitSetChannels(data, len);
+      const char* chStart = biscuitPlainReplyPending ? nullptr : strstr(buf, "channels=");
       if (chStart) {
         chStart += 9;
         uint8_t first = 0xFF, last = 0xFF;
@@ -2576,28 +3102,55 @@ static void jcmkOnRecv(const esp_now_recv_info_t* info,
           jcmkRole = r;
         }
       }
+      biscuitSendControl(11);
+    } else if (type == JCMK_MSG_ADMIN && len >= JCMK_ADMIN_LEGACY_LEN &&
+               len <= (int)sizeof(jcmk_admin_msg_t)) {
+      // Base guard is the legacy (pre-role) struct size so a 10-byte admin from
+      // an old/3rd-party Core still assigns channels. Read role only if present.
+      // The UPPER bound keeps a full-size (212-byte) Biscuit-style type-5 text
+      // frame from being misread as an admin frame (its text[0] lands on the
+      // `role` byte) when it isn't caught by the handshake branch above.
+      jcmkCoreLastSeenMs = millis();
+      if (jcmkCoreIsPiglet) jcmkCycleEpochMs = millis();
+      const jcmk_admin_msg_t* adm = (const jcmk_admin_msg_t*)data;
+      if (adm->assignment_version != jcmkAssignVer) {
+        jcmkAssignVer = adm->assignment_version;
+        jcmkStartIdx  = adm->start_channel_idx;
+        jcmkEndIdx    = adm->end_channel_idx;
+      }
+      if (len >= (int)sizeof(jcmk_admin_msg_t))
+        jcmkRole = adm->role;   // applied unconditionally (idempotent)
+      // Transmit-slot fields are only meaningful when paired with a confirmed
+      // Piglet Core; refreshed every ADMIN regardless of assignment_version.
+      if (jcmkCoreIsPiglet) {
+        jcmkSlotIndex = adm->node_index;
+        jcmkSlotCount = (adm->node_count > 0) ? adm->node_count : 1;
+      }
     }
   }
 }
 
 // ---- Core mode helpers (main loop only) ----
-static void coreFindOrAddNode(const uint8_t* mac, bool isBiscuit) {
+static void coreFindOrAddNode(const uint8_t* mac, bool isBiscuit, bool isPiglet) {
   for (uint8_t i = 0; i < CORE_MAX_NODES; i++) {
     if (coreNodes[i].active && memcmp(coreNodes[i].mac, mac, 6) == 0) {
-      coreNodes[i].lastHbMs = millis(); return;
+      coreNodes[i].lastHbMs = millis();
+      if (isPiglet) coreNodes[i].isPiglet = true;  // never downgrade once confirmed
+      return;
     }
   }
   for (uint8_t i = 0; i < CORE_MAX_NODES; i++) {
     if (!coreNodes[i].active) {
       coreNodes[i].active = true; coreNodes[i].lastHbMs = millis();
       coreNodes[i].recordsRx = 0; coreNodes[i].isBiscuit = isBiscuit;
+      coreNodes[i].isPiglet = isPiglet; coreNodes[i].slotIndex = 0;
       memcpy(coreNodes[i].mac, mac, 6);
       coreNodes[i].role = cfgRoleForMac(mac);  // wifi/ble/both from /wardriver.cfg
       coreNodeCount++; jcmkAddPeer(mac);
       // Re-send CORE_REPLY now that the peer is registered.
       coreSendReply(mac);
       Serial.printf("[CORE] New %s node %d: %02X:%02X:%02X:%02X:%02X:%02X role=%s\n",
-        isBiscuit ? "Biscuit" : "JCMK",
+        isPiglet ? "Piglet" : (isBiscuit ? "Biscuit" : "JCMK"),
         i, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
         roleToStr(coreNodes[i].role));
       // Ready-to-paste config line so the operator can pin this node's role.
@@ -2620,25 +3173,42 @@ static void coreReassignChannels() {
     startIdx += perNode;
   }
   coreAssignVer++;
+
+  // Assign deterministic transmit-slot indices among Piglet-confirmed nodes
+  // only -- JCMK/Biscuit nodes don't participate and are unaffected.
+  uint8_t pigletIdx = 0;
+  for (uint8_t n = 0; n < count; n++) {
+    if (coreNodes[slots[n]].isPiglet) coreNodes[slots[n]].slotIndex = pigletIdx++;
+  }
+  corePigletSlotCount = pigletIdx;
+
   for (uint8_t n = 0; n < count; n++) {
     uint8_t slot = slots[n];
-    if (coreNodes[slot].isBiscuit) {
+    // A marker-confirmed Piglet node also trips the isBiscuit size heuristic, but
+    // only the binary admin carries its transmit slot and role byte.
+    if (coreNodes[slot].isBiscuit && !coreNodes[slot].isPiglet) {
       coreSendBiscuitRoleAndConfig(coreNodes[slot].mac,
                                    coreNodes[slot].startIdx,
                                    coreNodes[slot].endIdx,
                                    coreNodes[slot].role);
     } else {
       jcmk_admin_msg_t msg; memcpy(msg.magic, JCMK_MAGIC, 4);
-      msg.type = JCMK_MSG_ADMIN; msg.node_count = count;
+      msg.type = JCMK_MSG_ADMIN;
       msg.assignment_version = coreAssignVer;
-      msg.node_index = n; msg.start_channel_idx = coreNodes[slot].startIdx;
+      msg.start_channel_idx = coreNodes[slot].startIdx;
       msg.end_channel_idx = coreNodes[slot].endIdx;
       msg.role = coreNodes[slot].role;   // wifi/ble/both from /wardriver.cfg
+      if (coreNodes[slot].isPiglet) {
+        msg.node_index = coreNodes[slot].slotIndex;
+        msg.node_count = corePigletSlotCount;
+      } else {
+        msg.node_index = n; msg.node_count = count;
+      }
       esp_now_send(coreNodes[slot].mac, (uint8_t*)&msg, sizeof(msg));
     }
     delay(10);
   }
-  Serial.printf("[CORE] Reassigned: %d nodes v%d\n", count, coreAssignVer);
+  Serial.printf("[CORE] Reassigned: %d nodes v%d (%d Piglet slots)\n", count, coreAssignVer, corePigletSlotCount);
 }
 
 // Re-send the current assignment to every node using its protocol.
@@ -2647,18 +3217,24 @@ static void coreResendAdminToAll() {
   uint8_t n = 0;
   for (uint8_t i = 0; i < CORE_MAX_NODES; i++) {
     if (!coreNodes[i].active) continue;
-    if (coreNodes[i].isBiscuit) {
+    if (coreNodes[i].isBiscuit && !coreNodes[i].isPiglet) {
       coreSendBiscuitRoleAndConfig(coreNodes[i].mac,
                                    coreNodes[i].startIdx,
                                    coreNodes[i].endIdx,
                                    coreNodes[i].role);
     } else {
       jcmk_admin_msg_t msg; memcpy(msg.magic, JCMK_MAGIC, 4);
-      msg.type = JCMK_MSG_ADMIN; msg.node_count = coreNodeCount;
+      msg.type = JCMK_MSG_ADMIN;
       msg.assignment_version = coreAssignVer;
-      msg.node_index = n; msg.start_channel_idx = coreNodes[i].startIdx;
+      msg.start_channel_idx = coreNodes[i].startIdx;
       msg.end_channel_idx = coreNodes[i].endIdx;
       msg.role = coreNodes[i].role;      // wifi/ble/both from /wardriver.cfg
+      if (coreNodes[i].isPiglet) {
+        msg.node_index = coreNodes[i].slotIndex;
+        msg.node_count = corePigletSlotCount;
+      } else {
+        msg.node_index = n; msg.node_count = coreNodeCount;
+      }
       esp_now_send(coreNodes[i].mac, (uint8_t*)&msg, sizeof(msg));
     }
     n++;
@@ -2686,8 +3262,9 @@ static void coreParseAndLogText(const char* line) {
   int ch=s.substring(p2+1,p3).toInt(), rssi=s.substring(p3+1).toInt();
   GpsFix g = captureGpsFix();
   digitalWrite(PINS.tft_cs, HIGH);
-  appendWigleRow(bssid, ssid, auth, iso8601NowUTC(), ch, rssi, g.lat, g.lon, g.altM, g.accM);
-  coreRecordsRx++;
+  if (appendWigleRow(bssid, ssid, auth, iso8601NowUTC(), ch, rssi, g.lat, g.lon, g.altM, g.accM)) {
+    coreRecordsRx++;
+  }
 }
 
 // Log one node-forwarded BLE observation, stamping the Core's own GPS/time
@@ -2721,6 +3298,7 @@ static void enterCoreMode() {
   esp_err_t err=esp_now_init();
   if (err!=ESP_OK) { Serial.printf("[CORE] init failed: %d\n",(int)err); return; }
   esp_now_register_recv_cb(jcmkOnRecv);
+  esp_now_register_send_cb(jcmkOnSent);
   delay(50); jcmkSetChannel(JCMK_ESPNOW_CH);
   { uint8_t pri; wifi_second_chan_t sec; esp_wifi_get_channel(&pri, &sec);
     Serial.printf("[CORE] Channel after set: %d (target=%d)%s\n", pri, JCMK_ESPNOW_CH,
@@ -2751,7 +3329,12 @@ static void coreModeTick() {
   uint32_t now=millis();
   while (coreReqHead!=coreReqTail) {
     uint8_t i=coreReqHead; coreReqHead=(coreReqHead+1)%CORE_REQ_QUEUE;
-    coreFindOrAddNode(coreReqBuf[i].mac, coreReqBuf[i].isBiscuit); coreReassignChannels();
+    coreFindOrAddNode(coreReqBuf[i].mac, coreReqBuf[i].isBiscuit, coreReqBuf[i].isPiglet);
+    coreReassignChannels();
+  }
+  if (corePigletUpgraded) {
+    corePigletUpgraded = false;
+    coreReassignChannels();
   }
   while (coreTextHead!=coreTextTail) {
     uint8_t i=coreTextHead; coreTextHead=(coreTextHead+1)%CORE_TEXT_QUEUE;
@@ -2782,8 +3365,8 @@ static void coreModeTick() {
 //  window (heartbeat + NODE_ADMIN_WIN_MS) before the next cycle.
 // ================================================================
 static void nodeDoScanTick() {
-  uint8_t numCh = (jcmkEndIdx >= jcmkStartIdx)
-                ? (jcmkEndIdx - jcmkStartIdx + 1) : 0;
+  uint8_t numCh = biscuitChannelCount ? biscuitChannelCount :
+                  ((jcmkEndIdx >= jcmkStartIdx) ? (jcmkEndIdx - jcmkStartIdx + 1) : 0);
   if (numCh == 0) return;
 
   // Admin window: radio is on ch 6, heartbeat already sent, just waiting
@@ -2807,8 +3390,8 @@ static void nodeDoScanTick() {
     }
 
     uint8_t chIdx = jcmkStartIdx + nodeScanChOffset;
-    if (chIdx >= JCMK_NUM_CHANNELS) { nodeScanChOffset++; return; }
-    uint8_t channel = JCMK_CHANNELS[chIdx];
+    if (!biscuitChannelCount && chIdx >= JCMK_NUM_CHANNELS) { nodeScanChOffset++; return; }
+    uint8_t channel = biscuitChannelCount ? biscuitChannels[nodeScanChOffset] : JCMK_CHANNELS[chIdx];
 
     // Async scan of this single channel only (no blocking)
     int16_t rc = WiFi.scanNetworks(/*async*/true, /*hidden*/true,
@@ -2827,30 +3410,95 @@ static void nodeDoScanTick() {
 
   if (n > 0) {
     jcmkNetworksFound += (uint32_t)n;
-    // Return to ch 6 before any ESP-Now send (JCMK sendBroadcastStringPlain pattern).
-    // The scan left the radio on the scan channel; Core listens only on ch 6.
-    jcmkSetChannel(JCMK_ESPNOW_CH);
+
     // Node-side: forward each BSSID once. Also gated on dedupEnabled — with
     // dedup off the Core is expected to log every sighting, so the node must
     // not swallow repeats before they ever reach it.
     static WifiSeenRing gFwdSeen(cfg.bleMaxResults);
-    for (int i = 0; i < n; i++) {
-      String bssid = WiFi.BSSIDstr(i);
-      if (cfg.dedupEnabled && !gFwdSeen.firstTime(bssid)) continue;  // already forwarded
-      String ssid  = WiFi.SSID(i);
-      String auth  = authModeToString(WiFi.encryptionType(i));
-      int    ch    = WiFi.channel(i);
-      int    rssi  = WiFi.RSSI(i);
-      String line  = bssid + "," + ssid + "," + auth + ","
-                   + String(ch) + "," + String(rssi) + ",W";
-      jcmkSendText(line);
-      jcmkSentCount++;
+
+    if (!jcmkCoreIsPiglet) {
+      // Legacy immediate-send path: non-Piglet Core (real JCMK hardware or
+      // Biscuit Pro), or Core type not yet confirmed. Unchanged from before.
+      jcmkSetChannel(JCMK_ESPNOW_CH);
+      for (int i = 0; i < n; i++) {
+        String bssid = WiFi.BSSIDstr(i);
+        if (cfg.dedupEnabled && !gFwdSeen.firstTime(bssid)) continue;  // already forwarded
+        String ssid  = WiFi.SSID(i);
+        String auth  = authModeToString(WiFi.encryptionType(i));
+        if (biscuitPlainReplyPending) {
+          if (auth == "OPEN") auth = "[OPEN]";
+          else if (auth == "WEP") auth = "[WEP]";
+          else if (auth == "WPA") auth = "[WPA_PSK]";
+          else if (auth == "WPA2") auth = "[WPA2_PSK]";
+          else if (auth == "WPA3") auth = "[WPA3_PSK]";
+          else if (auth == "WPAWPA2") auth = "[WPA_WPA2_PSK]";
+          else if (auth == "WPA2EAP") auth = "[WPA2_ENTERPRISE]";
+          else if (auth == "WPA2WPA3") auth = "[WPA2_WPA3_PSK]";
+          else auth = "[UNDEFINED]";
+        }
+        int    ch    = WiFi.channel(i);
+        int    rssi  = WiFi.RSSI(i);
+        String line  = bssid + "," + ssid + "," + auth + ","
+                     + String(ch) + "," + String(rssi) + ",W";
+        // Log the exact payload content -- we've verified scanning finds
+        // networks and sends are attempted/delivered at the radio level, but
+        // never actually inspected what's inside the message being sent.
+        Serial.printf("[MESH] TX: %s\n", line.c_str());
+        jcmkSendText(line);
+        jcmkSentCount++;
+      }
+      ledPulseGreen();
+    } else {
+      // Piglet-to-Piglet: buffer results instead of sending immediately.
+      // Scanning keeps running at full pace, untouched by other nodes'
+      // schedules -- jcmkPigletSlotTick() flushes this buffer only during
+      // this node's own deterministic transmit slot.
+      for (int i = 0; i < n; i++) {
+        String bssid = WiFi.BSSIDstr(i);
+        if (cfg.dedupEnabled && !gFwdSeen.firstTime(bssid)) continue;  // already forwarded
+        String ssid  = WiFi.SSID(i);
+        String auth  = authModeToString(WiFi.encryptionType(i));
+        int    ch    = WiFi.channel(i);
+        int    rssi  = WiFi.RSSI(i);
+        String line  = bssid + "," + ssid + "," + auth + ","
+                     + String(ch) + "," + String(rssi) + ",W";
+        jcmkPendingPush(line);
+      }
     }
-    ledPulseGreen();
   }
   WiFi.scanDelete();
   nodeScanActive = false;
   nodeScanChOffset++;
+}
+
+// ================================================================
+//  Piglet-to-Piglet deterministic transmit-slot flush. Only ever active
+//  when jcmkCoreIsPiglet is true; otherwise a no-op, so non-Piglet
+//  pairings are completely unaffected. Never interrupts an in-flight
+//  scan (only runs in the natural gap between channel scans), so a
+//  node's own scanning loop is never slowed down by this.
+// ================================================================
+static void jcmkPigletSlotTick() {
+  if (!jcmkCoreIsPiglet) return;
+  if (nodeScanActive) return;      // never interrupt a live async scan
+  if (jcmkPendingEmpty()) return;
+
+  uint32_t slotCount = (jcmkSlotCount > 0) ? jcmkSlotCount : 1;
+  uint32_t cycleMs   = JCMK_SLOT_MS * slotCount;
+  uint32_t cyclePos  = (millis() - jcmkCycleEpochMs) % cycleMs;
+  uint32_t slotStart = (uint32_t)jcmkSlotIndex * JCMK_SLOT_MS;
+
+  if (cyclePos < slotStart || cyclePos >= slotStart + JCMK_SLOT_MS) return;  // not my turn yet
+
+  jcmkSetChannel(JCMK_ESPNOW_CH);
+  String line;
+  uint8_t sent = 0;
+  while (sent < 16 && jcmkPendingPop(line)) {
+    jcmkSendText(line);
+    jcmkSentCount++;
+    sent++;
+  }
+  ledPulseGreen();
 }
 
 // Enter mesh node mode — call on page 4 entry
@@ -2859,9 +3507,19 @@ static void enterNodeMode() {
   meshNodeActive        = false;
   jcmkHaveCore          = false;
   jcmkCoreFoundPending  = false;
+  jcmkCoreIsPigletPending = false;
+  jcmkCoreIsPiglet      = false;
+  jcmkSlotIndex         = 0;
+  jcmkSlotCount         = 1;
+  jcmkCycleEpochMs      = 0;
+  jcmkCoreLastSeenMs    = 0;
+  jcmkPendingHead       = 0;
+  jcmkPendingTail       = 0;
   jcmkNetworksFound     = 0;
   jcmkSentCount         = 0;
+  jcmkSendFailCount     = 0;
   jcmkHbCounter         = 0;
+  jcmkTextCounter       = 0;
   jcmkLastHbMs          = 0;
   jcmkLastReqMs         = 0;
   jcmkReqInterval       = JCMK_REQ_INIT_MS;
@@ -2872,6 +3530,7 @@ static void enterNodeMode() {
   nodeScanActive        = false;
   nodeScanChOffset      = 0;
   nodeScanAdminWin      = false;
+  biscuitChannelCount   = 0;
 
   // Mesh mode owns the WiFi stack — prevent stopAPIfAllowed() from firing
   // WiFi.disconnect(true,true) after esp_now_init() would kill the ESP-Now driver.
@@ -2893,6 +3552,7 @@ static void enterNodeMode() {
     return;
   }
   esp_now_register_recv_cb(jcmkOnRecv);
+  esp_now_register_send_cb(jcmkOnSent);
 
   delay(50);
   jcmkSetChannel(JCMK_ESPNOW_CH);
@@ -2943,12 +3603,43 @@ static void nodeModeTick() {
   if (jcmkCoreFoundPending) {
     jcmkCoreFoundPending = false;
     memcpy(jcmkCoreMac, jcmkCoreMacPending, 6);
-    jcmkHaveCore    = true;
-    jcmkReqInterval = JCMK_REQ_INIT_MS;
+    jcmkHaveCore       = true;
+    jcmkCoreIsPiglet   = jcmkCoreIsPigletPending;
+    jcmkCoreLastSeenMs = now;
+    jcmkCycleEpochMs   = now;
+    jcmkReqInterval    = JCMK_REQ_INIT_MS;
     jcmkAddPeer(jcmkCoreMac);
-    Serial.printf("[MESH] Core: %02X:%02X:%02X:%02X:%02X:%02X\n",
+    if (biscuitPlainReplyPending) {
+      // Identify ourselves to the Biscuit Core ("Piglet:<version>") and give
+      // it a short ch-6 admin window to send its role/channel-config handshake.
+      jcmkSetChannel(JCMK_ESPNOW_CH);
+      biscuitSendControl(7, 0, "Piglet:" FIRMWARE_VERSION);
+      nodeScanAdminWin = true;
+      nodeScanAdminMs = now;
+    }
+    Serial.printf("[MESH] Core: %02X:%02X:%02X:%02X:%02X:%02X%s\n",
       jcmkCoreMac[0], jcmkCoreMac[1], jcmkCoreMac[2],
-      jcmkCoreMac[3], jcmkCoreMac[4], jcmkCoreMac[5]);
+      jcmkCoreMac[3], jcmkCoreMac[4], jcmkCoreMac[5],
+      jcmkCoreIsPiglet ? " (Piglet — slot scheduling active)" : "");
+  }
+
+  // Core-timeout detection: if the Core goes silent, stop scanning/sending
+  // into the void and return to actively searching for a (possibly new) Core.
+  if (jcmkHaveCore && (now - jcmkCoreLastSeenMs >= JCMK_CORE_TIMEOUT_MS)) {
+    Serial.println("[MESH] Core timed out — returning to search");
+    if (esp_now_is_peer_exist(jcmkCoreMac)) esp_now_del_peer(jcmkCoreMac);
+    jcmkHaveCore     = false;
+    jcmkCoreIsPiglet = false;
+    jcmkAssignVer    = 0;
+    jcmkStartIdx     = 0;
+    jcmkEndIdx       = JCMK_NUM_CHANNELS - 1;
+    jcmkSlotIndex    = 0;
+    jcmkSlotCount    = 1;
+    jcmkPendingHead  = jcmkPendingTail = 0;  // drop any buffered-but-unsent results
+    nodeScanActive   = false;
+    nodeScanAdminWin = false;
+    biscuitChannelCount = 0;
+    jcmkReqInterval  = JCMK_REQ_INIT_MS;
   }
 
   // CORE_REQUEST with backoff (only while radio is free)
@@ -3000,10 +3691,20 @@ static void nodeModeTick() {
   // Per-channel async scan — runs while connected to Core, but never during a
   // BLE window (an active Wi-Fi scan would starve BLE of coex airtime) and
   // never on a BLE-only node.
-  if (jcmkHaveCore && !bleWindowActive && jcmkRole != NODE_ROLE_BLE) nodeDoScanTick();
+  // jcmkPigletSlotTick() only ever acts for confirmed-Piglet pairings, and
+  // only in the gap between scans, so it never affects scan timing itself.
+  if (jcmkHaveCore) {
+    jcmkPigletSlotTick();
+    if (!bleWindowActive && jcmkRole != NODE_ROLE_BLE) nodeDoScanTick();
+  }
 #else
-  // Per-channel async scan — runs continuously while connected to Core
-  if (jcmkHaveCore) nodeDoScanTick();
+  // Per-channel async scan — runs continuously while connected to Core.
+  // jcmkPigletSlotTick() only ever acts for confirmed-Piglet pairings, and
+  // only in the gap between scans, so it never affects scan timing itself.
+  if (jcmkHaveCore) {
+    jcmkPigletSlotTick();
+    nodeDoScanTick();
+  }
 #endif
 }
 
@@ -3128,11 +3829,17 @@ static void drawPageMeshNode() {
     if (cfg.bleEnabled) { tft.print(" B:"); tft.print(bleSentCount); }
 #endif
 
+    // "Sent" only means esp_now_send() was called; "Fail" reflects the
+    // actual delivery-status callback, so a healthy Sent count with a
+    // climbing Fail count means the radio itself is dropping the frames.
     tft.fillRect(0, 90, W, 10, BLACK); tft.setCursor(2, 91);
+    tft.print("Fail: "); tft.print(jcmkSendFailCount);
+
+    tft.fillRect(0, 103, W, 10, BLACK); tft.setCursor(2, 104);
     tft.print("ENOW ch: "); tft.print(JCMK_ESPNOW_CH);
 
     // Hold hint
-    tft.fillRect(0, 104, W, 10, BLACK); tft.setCursor(2, 105);
+    tft.fillRect(0, 117, W, 10, BLACK); tft.setCursor(2, 118);
     tft.setTextColor(0x4208, BLACK); tft.print("Hold btn = Core mode");
     tft.setTextColor(WHITE, BLACK);
   }
@@ -3164,8 +3871,16 @@ static bool initSD_SharedSPI() {
   digitalWrite(PINS.tft_cs, HIGH);
   delay(100);
 
-  const uint32_t freqs[] = { 100000, 200000, 400000, 1000000, 2000000, 4000000, 8000000 };
+  // Try fastest-first (descending), capped by cfg.sdMaxSpiHz, and stop at the
+  // first speed that mounts successfully. NOTE: this previously iterated
+  // ascending and returned on first success -- since low speeds almost
+  // always work, the card was effectively always pinned to 100 kHz and
+  // never got a chance to negotiate anywhere near its real capability.
+  uint32_t capHz = (cfg.sdMaxSpiHz > 0) ? cfg.sdMaxSpiHz : 20000000;
+  const uint32_t freqs[] = { 20000000, 16000000, 12000000, 8000000, 4000000, 2000000, 1000000, 400000, 200000, 100000 };
   for (size_t i = 0; i < sizeof(freqs)/sizeof(freqs[0]); i++) {
+    if (freqs[i] > capHz) continue;  // skip entries above the configured cap
+
     SD.end(); delay(20);
     Serial.printf("[SD] SD.begin(CS=%d) @ %lu Hz ... ", PINS.sd_cs, (unsigned long)freqs[i]);
     bool ok = SD.begin(PINS.sd_cs, SPI, freqs[i]);
@@ -3174,7 +3889,8 @@ static bool initSD_SharedSPI() {
     if (ok) {
       uint8_t type = SD.cardType();
       if (type == CARD_NONE) { SD.end(); continue; }
-      Serial.printf("[SD] cardType=%u, size=%llu MB\n", type, SD.cardSize() / (1024ULL * 1024ULL));
+      Serial.printf("[SD] Running at %lu Hz, cardType=%u, size=%llu MB\n",
+                    (unsigned long)freqs[i], type, SD.cardSize() / (1024ULL * 1024ULL));
       if (!SD.exists("/logs")) SD.mkdir("/logs");
       if (!SD.exists("/uploaded")) SD.mkdir("/uploaded");
       return true;
@@ -3191,7 +3907,7 @@ static bool initSD_SharedSPI() {
 static void handleRoot() { server.sendHeader("Cache-Control", "no-store"); server.send_P(200, "text/html", INDEX_HTML); }
 
 static void handleStatus() {
-  DynamicJsonDocument doc(2048);  // heap, not stack — avoids task stack overflow
+  DynamicJsonDocument doc(3072);  // heap, not stack — avoids task stack overflow; bumped for ssidWhitelist1..10
   bool allowScan = scanningEnabled && sdOk && (userScanOverride || !autoPaused);
   doc["scanningEnabled"] = scanningEnabled;
   doc["allowScan"] = allowScan;
@@ -3245,6 +3961,10 @@ static void handleStatus() {
   c["rotateScreen180"] = cfg.rotateScreen180;
   c["autoStartAfterUpload"] = cfg.autoStartAfterUpload;
   c["bleEnabled"] = cfg.bleEnabled;
+  c["uploadOnNetworkSeen"] = cfg.uploadOnNetworkSeen;
+  for (int i = 0; i < 10; i++) {
+    c[String("ssidWhitelist") + String(i + 1)] = cfg.ssidWhitelist[i];
+  }
 
   String out; serializeJson(doc, out);
   server.send(200, "application/json", out);
@@ -3360,6 +4080,7 @@ static void handleSaveConfig() {
     if (parseKeyValueLine(line, k, v)) { cfgAssignKV(k, v); any = true; }
   }
   if (!any) { server.send(400, "text/plain", "No valid lines"); return; }
+  cfgEnforceMutualExclusion();
   bool ok = saveConfigToSD();
   server.send(ok ? 200 : 500, "text/plain", ok ? "OK" : "FAIL");
 }
@@ -3413,9 +4134,12 @@ static void handleCleanup() {
       root.close();
     }
     for (const String& path : toDelete) {
-      if (!csvHasDataRows(path)) {
-        Serial.printf("[CLEANUP] Deleting empty CSV: %s\n", pathBasename(path).c_str());
-        SD.remove(path);
+      uint32_t sz = 0;
+      if (!csvHasDataRows(path, &sz)) {
+        Serial.printf("[CLEANUP] Empty CSV (%u bytes), deleting: %s\n", (unsigned)sz, pathBasename(path).c_str());
+        if (!SD.remove(path)) {
+          Serial.printf("[CLEANUP] WARNING: SD.remove failed for %s -- file left in place\n", pathBasename(path).c_str());
+        }
       }
     }
   }
@@ -3449,18 +4173,53 @@ static void handleWigleUploadOne() {
   digitalWrite(PINS.tft_cs, HIGH);
   if (!SD.exists(path)) { server.send(404, "text/plain", "Not found"); return; }
 
+  bool hasWigle = cfg.wigleBasicToken.length() >= 8;
+  bool hasWdg   = cfg.wdgwarsApiKey.length()   >= 8;
+  if (!hasWigle && !hasWdg) {
+    server.send(400, "text/plain", "No WiGLE token or WDGoWars API key configured");
+    return;
+  }
+
   uploading = true; uploadPausedScanWasEnabled = scanningEnabled; scanningEnabled = false;
   uploadTotalFiles = 1; uploadDoneFiles = 0; uploadCurrentFile = path;
   ledBlue();
 
-  bool ok = uploadFileToWigle(path);
+  // Mirrors the batch upload flow (uploadAllCsvsToWigle): try WDGoWars first
+  // (if configured), then WiGLE, and move the file to /uploaded if EITHER
+  // succeeds. Previously this only ever attempted WiGLE, so a file uploaded
+  // via this per-file button never moved out of /logs when only a WDGoWars
+  // API key was configured (no WiGLE token).
+  wigleLastHttpCode = 0;  // avoid reporting a stale code if WiGLE isn't attempted below
+  bool wdgOk = false;
+  if (hasWdg) {
+    uploadTargetName = "WDGW UL";
+    tftWigleUploadScreen(uploadDoneFiles, uploadTotalFiles, pathBasename(path));
+    wdgOk = uploadFileToWdgwars(path);
+    if (hasWigle) delay(1500);  // brief settle between TLS sessions
+  }
+  String wdgResult = uploadLastResult;  // preserve before uploadFileToWigle overwrites it
+
+  bool wigleOk = false;
+  if (hasWigle) {
+    uploadTargetName = "WiGLE UL";
+    tftWigleUploadScreen(uploadDoneFiles, uploadTotalFiles, pathBasename(path));
+    wigleOk = uploadFileToWigle(path);
+  }
+
   uploadDoneFiles = 1; uploading = false;
-  scanningEnabled = uploadPausedScanWasEnabled; uploadCurrentFile = "";
+  scanningEnabled = uploadPausedScanWasEnabled; uploadCurrentFile = ""; uploadTargetName = "";
   ledOff(); forceStatusFullRedraw();
+
+  bool ok = wigleOk || wdgOk;
   if (ok) moveToUploaded(path);
 
+  String message = uploadLastResult;
+  if (hasWdg && hasWigle) {
+    message = "WDGW: " + wdgResult + " | WiGLE: " + uploadLastResult;
+  }
+
   DynamicJsonDocument doc(384);
-  doc["ok"] = ok; doc["httpCode"] = wigleLastHttpCode; doc["message"] = uploadLastResult;
+  doc["ok"] = ok; doc["httpCode"] = wigleLastHttpCode; doc["message"] = message;
   String out; serializeJson(doc, out);
   server.send(ok ? 200 : 500, "application/json", out);
 }
@@ -3714,6 +4473,60 @@ static bool shouldPauseScanning() {
   return false;
 }
 
+// ---- Home network auto-return: connect + upload mid-drive ----
+
+// Minimum time between connection attempts triggered by seeing the home
+// SSID in scan results -- avoids hammering connectSTA() every scan cycle
+// (every ~1.5 s in aggressive mode) while lingering near the edge of range.
+static const uint32_t HOME_RETURN_RETRY_MS = 30000UL;
+
+static void checkHomeNetworkReturn() {
+  if (!homeNetworkSeen) return;
+  homeNetworkSeen = false;  // consume -- re-armed next time it's seen in a scan
+
+  // Feature disabled via config -- toggleable, default on.
+  if (!cfg.uploadOnNetworkSeen) return;
+
+  // Already connected, or AP actively serving the config UI -- nothing to do.
+  if (WiFi.status() == WL_CONNECTED) return;
+  if (apWindowActive) return;
+
+  static uint32_t lastAttemptMs = 0;
+  if (lastAttemptMs != 0 && (millis() - lastAttemptMs) < HOME_RETURN_RETRY_MS) return;
+  lastAttemptMs = millis();
+
+  Serial.println("[WIFI] Home network seen while wardriving -- connecting to upload");
+
+  bool staOk = connectSTA(12000);
+  lastStaStatus = WiFi.status();
+
+  if (!staOk) {
+    Serial.println("[WIFI] Home network connect failed -- resuming wardriving");
+    WiFi.setAutoReconnect(false);
+    WiFi.persistent(false);
+    WiFi.disconnect(true, false);  // eraseap=false keeps NVS credentials
+    delay(50);
+    WiFi.mode(WIFI_STA);           // idle STA ready for scanning
+    return;
+  }
+
+  // Connected -- shouldPauseScanning() now returns true so wardriving pauses
+  // automatically; handleStaTransitions() resumes it once STA disconnects
+  // (e.g. driving back out of home WiFi range).
+  bool hasWigle = cfg.wigleBasicToken.length() > 0;
+  bool hasWdg   = cfg.wdgwarsApiKey.length()   > 0;
+
+  if (sdOk && (hasWigle || hasWdg) && cfg.maxBootUploads != 0) {
+    Serial.print("[UPLOAD] Home network connected. Services: ");
+    if (hasWdg)   Serial.print("WDGoWars ");
+    if (hasWigle) Serial.print("WiGLE ");
+    Serial.println();
+    uploadAllCsvsToWigle(cfg.maxBootUploads);
+  } else {
+    Serial.println("[UPLOAD] Skipped (SD not ready, no tokens set, or maxBootUploads=0)");
+  }
+}
+
 // ---------------- Scan (2.4 + 5 GHz) ----------------
 static void processScanResults(int n) {
   if (n <= 0) { WiFi.scanDelete(); return; }
@@ -3724,6 +4537,10 @@ static void processScanResults(int n) {
 
   uint32_t wrote = 0;
   for (int i = 0; i < n; i++) {
+    // Periodic cooperative yield so a large batch (dense-area scan) doesn't
+    // monopolize the CPU between appendWigleRow()'s own flush-triggered yields.
+    if ((i & 0x0F) == 15) yield();
+
     int ch = WiFi.channel(i);
     bool chUnknown = (ch == 0);
     bool is2g = (ch >= 1 && ch <= 14) || chUnknown;
@@ -3736,11 +4553,17 @@ static void processScanResults(int n) {
     int rssi = WiFi.RSSI(i);
     String authStr = authModeToString(WiFi.encryptionType(i));
 
+    // Exact, case-sensitive match against the configured home network --
+    // lets the device notice it has returned home mid-drive instead of
+    // only checking at boot.
+    if (!homeNetworkSeen && cfg.homeSsid.length() > 0 && ssid == cfg.homeSsid) {
+      homeNetworkSeen = true;
+    }
+
     if (is2g) networksFound2G++;
     else      networksFound5G++;
 
-    appendWigleRow(mac, ssid, authStr, firstSeen, ch, rssi, lat, lon, altM, accM);
-    wrote++;
+    if (appendWigleRow(mac, ssid, authStr, firstSeen, ch, rssi, lat, lon, altM, accM)) wrote++;
   }
 
   WiFi.scanDelete();
@@ -4060,8 +4883,13 @@ void setup() {
         }
         root.close();
       }
-      for (const String& path : toDelete)
-        if (!csvHasDataRows(path)) { Serial.printf("[CLEANUP] Deleting: %s\n", pathBasename(path).c_str()); SD.remove(path); }
+      for (const String& path : toDelete) {
+        uint32_t sz = 0;
+        if (!csvHasDataRows(path, &sz)) {
+          Serial.printf("[CLEANUP] Empty CSV (%u bytes), deleting: %s\n", (unsigned)sz, pathBasename(path).c_str());
+          if (!SD.remove(path)) Serial.printf("[CLEANUP] WARNING: SD.remove failed for %s -- file left in place\n", pathBasename(path).c_str());
+        }
+      }
     }
   }
 
@@ -4137,6 +4965,10 @@ void setup() {
       // (if any) was only needed for auto-upload and must not remain active
       // or ESP-Now channel control will conflict with the STA home channel.
       if (WiFi.status() == WL_CONNECTED || WiFi.getMode() != WIFI_OFF) {
+        // Give any WDGoWars jobs queued during boot upload a brief chance to
+        // resolve before we drop the STA connection they'd need to check on.
+        wdgwarsDrainPendingJobs(5000);
+
         Serial.println("[BOOT] Tearing down STA before Core mode");
         WiFi.disconnect(true, true);
         WiFi.mode(WIFI_OFF);
@@ -4271,7 +5103,15 @@ void loop() {
 
   // Skip STA transition handler in mesh mode — it calls WiFi.disconnect(wifioff=true)
   // which stops the WiFi driver and deinits ESP-Now.
-  if (!meshNodeActive && !meshCoreActive) handleStaTransitions();
+  if (!meshNodeActive && !meshCoreActive) {
+    handleStaTransitions();
+    checkHomeNetworkReturn();
+  }
+
+  // Check on any WDGoWars jobs queued during the last upload batch. This is
+  // rate-limited internally to at most one short network round-trip per
+  // call, so it never blocks scanning, GPS, or the display.
+  wdgwarsServicePendingJobs();
 
   // Scanning — mesh page handles its own logic; skip normal scan path
   if (currentPage == 4) {

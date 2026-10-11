@@ -250,9 +250,9 @@ void setup() {
 
   SPI.begin(pins.sd_sck, pins.sd_miso, pins.sd_mosi, pins.sd_cs);
 
-  // Try SD at a reasonable speed first, then fall back slower
-  sdOk = SD.begin(pins.sd_cs, SPI, 8000000);
-  if (!sdOk) sdOk = SD.begin(pins.sd_cs, SPI, 4000000);
+  // Negotiate the fastest working SD clock (descending ladder, capped by
+  // cfg.sdMaxSpiHz) instead of a fixed speed.
+  sdOk = sdBeginBestClock(pins.sd_cs);
 
   Serial.print("[SD] SD.begin (bootstrap pins): ");
   Serial.println(sdOk ? "OK" : "FAIL");
@@ -296,8 +296,7 @@ void setup() {
 
     SPI.begin(pins.sd_sck, pins.sd_miso, pins.sd_mosi, pins.sd_cs);
 
-    sdOk = SD.begin(pins.sd_cs, SPI, 8000000);
-    if (!sdOk) sdOk = SD.begin(pins.sd_cs, SPI, 4000000);
+    sdOk = sdBeginBestClock(pins.sd_cs);
 
     Serial.print("[SD] SD.begin (final pins): ");
     Serial.println(sdOk ? "OK" : "FAIL");
@@ -331,8 +330,7 @@ void setup() {
       Serial.println("[SD] Re-init SPI + SD after config pinmap change...");
       SPI.begin(pins.sd_sck, pins.sd_miso, pins.sd_mosi, pins.sd_cs);
 
-      sdOk = SD.begin(pins.sd_cs, SPI, 8000000);
-      if (!sdOk) sdOk = SD.begin(pins.sd_cs, SPI, 4000000);
+      sdOk = sdBeginBestClock(pins.sd_cs);
 
       Serial.print("[SD] SD.begin (post-config pins): ");
       Serial.println(sdOk ? "OK" : "FAIL");
@@ -496,6 +494,10 @@ void setup() {
     String mm = cfg.meshModeOnBoot; mm.toLowerCase();
     bool meshBoot = (mm == "core" || mm == "node");
     if (cfg.autoStartAfterUpload && staOk && !meshBoot) {
+      // Give any WDGoWars jobs queued during boot upload a brief chance to
+      // resolve before we drop the STA connection they'd need to check on.
+      wdgwarsDrainPendingJobs(5000);
+
       Serial.println("[BOOT] autoStartAfterUpload: disconnecting STA — wardriving begins now");
       WiFi.setAutoReconnect(false);
       WiFi.persistent(false);
@@ -556,6 +558,10 @@ void setup() {
       // (if any) was only needed for auto-upload and must not remain active
       // or ESP-Now channel control will conflict with the STA home channel.
       if (WiFi.status() == WL_CONNECTED || WiFi.getMode() != WIFI_OFF) {
+        // Give any WDGoWars jobs queued during boot upload a brief chance to
+        // resolve before we drop the STA connection they'd need to check on.
+        wdgwarsDrainPendingJobs(5000);
+
         Serial.println("[BOOT] Tearing down STA before Core mode");
         WiFi.disconnect(true, true);
         WiFi.mode(WIFI_OFF);
@@ -709,7 +715,15 @@ void loop() {
 
   // Skip STA transition handler in mesh mode — it calls WiFi.disconnect(wifioff=true)
   // which stops the WiFi driver and deinits ESP-Now.
-  if (!meshNodeActive && !meshCoreActive) handleStaTransitions();
+  if (!meshNodeActive && !meshCoreActive) {
+    handleStaTransitions();
+    checkHomeNetworkReturn();
+  }
+
+  // Check on any WDGoWars jobs queued during the last upload batch. This is
+  // rate-limited internally to at most one short network round-trip per
+  // call, so it never blocks scanning, GPS, or the display.
+  wdgwarsServicePendingJobs();
 
   // Scanning – page-aware logic
   // Mesh node page handles its own scan via nodeModeTick(); skip normal path.

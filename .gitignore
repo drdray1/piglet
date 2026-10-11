@@ -3,6 +3,7 @@
 *.Zip
 *.ZIP
 AGENTS.md
+tools/
 
 # Arduino build artifacts (compiled binaries, maps, sdkconfig)
 build/

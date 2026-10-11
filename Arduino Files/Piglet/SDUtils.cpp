@@ -6,7 +6,7 @@
 #include "BleDedupe.h"
 #include "Config.h"
 
-static void writeCsvLine(const String& line);
+static bool writeCsvLine(const char* line, size_t len);
 
 // Wi-Fi "log once" dedupe ring. A given BSSID is written to the CSV only once
 // per session (until evicted past the cap), matching the upstream JCMK/Biscuit
@@ -67,14 +67,72 @@ bool isAllowedDataPath(const String& p) {
   return p.startsWith("/logs/") || p.startsWith("/uploaded/");
 }
 
+// ---- SD clock negotiation ----
+// Tries a descending list of SPI clock speeds (fastest first, capped by
+// cfg.sdMaxSpiHz) and returns as soon as one mounts successfully, so the
+// card runs as fast as the wiring/card actually supports instead of being
+// pinned to a conservative fixed speed.
+bool sdBeginBestClock(uint8_t csPin) {
+  static const uint32_t kLadder[] = {
+    20000000, 16000000, 12000000, 8000000, 4000000, 1000000
+  };
+  uint32_t capHz = (cfg.sdMaxSpiHz > 0) ? cfg.sdMaxSpiHz : 20000000;
+
+  for (size_t i = 0; i < sizeof(kLadder) / sizeof(kLadder[0]); i++) {
+    uint32_t hz = kLadder[i];
+    if (hz > capHz) continue;  // skip entries above the configured cap
+
+    if (SD.begin(csPin, SPI, hz)) {
+      Serial.printf("[SD] Running at %lu Hz\n", (unsigned long)hz);
+      return true;
+    }
+    SD.end();
+  }
+
+  // Last-resort attempt at the cap's own value in case it doesn't match a
+  // ladder rung exactly (e.g. a user set sdMaxSpiHz=25000000).
+  if (capHz > 0 && SD.begin(csPin, SPI, capHz)) {
+    Serial.printf("[SD] Running at %lu Hz\n", (unsigned long)capHz);
+    return true;
+  }
+
+  return false;
+}
+
+// ---- SD bus recovery ----
+// After sustained heavy SD I/O (large batch uploads at high SPI clock), the
+// SD/SPI bus can wedge, causing SD.exists()/SD.open() to fail even though
+// the underlying file is intact on the card. A full unmount + remount at
+// the negotiated best clock usually clears it. Rate-limited so a genuinely
+// dead card doesn't get hammered with a remount attempt on every file.
+static uint32_t sdLastRecoverMs = 0;
+bool sdTryRecover() {
+  uint32_t now = millis();
+  if (now - sdLastRecoverMs < 4000) return false;
+  sdLastRecoverMs = now;
+
+  Serial.println("[SD] Attempting SD bus recovery (SD.end + reinit)...");
+  SD.end();
+  delay(50);
+  bool ok = sdBeginBestClock(pins.sd_cs);
+  sdOk = ok;
+  Serial.printf("[SD] Recovery %s\n", ok ? "OK" : "FAILED");
+  return ok;
+}
+
 // ---- Move to uploaded ----
 
 bool moveToUploaded(const String& srcPath) {
   if (!sdOk) return false;
   if (!SD.exists(srcPath)) {
-    Serial.print("[SD] moveToUploaded: source missing: ");
+    Serial.print("[SD] moveToUploaded: source missing, attempting recovery: ");
     Serial.println(srcPath);
-    return false;
+    if (!sdTryRecover() || !SD.exists(srcPath)) {
+      Serial.print("[SD] moveToUploaded: source missing: ");
+      Serial.println(srcPath);
+      return false;
+    }
+    Serial.println("[SD] moveToUploaded: SD recovered, source found");
   }
 
   // Ensure folder exists
@@ -222,7 +280,8 @@ bool openLogFile() {
   if      (pn.indexOf("EXP") >= 0) boardModel = "Xiao-ESP32S3-Exp";
   else if (pn.indexOf("C5")  >= 0) boardModel = "Xiao-ESP32C5";
   else if (pn.indexOf("C6")  >= 0) boardModel = "Xiao-ESP32C6";
-  else                              boardModel = "Xiao-ESP32S3";
+  else if (pn.indexOf("C3")  >= 0) boardModel = "Xiao-ESP32C3";
+  else                             boardModel = "Xiao-ESP32S3";
 
   // WiGLE WiFi 1.6 header
   logFile.print("WigleWifi-1.6,appRelease=");
@@ -247,18 +306,44 @@ void closeLogFile() {
   }
 }
 
-void appendWigleRow(const String& mac, const String& ssid, const String& auth,
+// Copy `in` into fixed buffer `out` (size outSize), doubling any embedded
+// double-quote characters per CSV escaping rules (RFC4180-style). Truncates
+// safely rather than overflowing if the (unexpectedly long/malformed) input
+// wouldn't fit.
+static void csvEscapeQuotes(const String& in, char* out, size_t outSize) {
+  size_t o = 0;
+  size_t n = in.length();
+  for (size_t i = 0; i < n; i++) {
+    char c = in[i];
+    if (c == '"') {
+      if (o + 2 >= outSize) break;  // no room left for the doubled quote
+      out[o++] = '"';
+      out[o++] = '"';
+    } else {
+      if (o + 1 >= outSize) break;
+      out[o++] = c;
+    }
+  }
+  out[o] = '\0';
+}
+
+bool appendWigleRow(const String& mac, const String& ssid, const String& auth,
                     const String& firstSeen, int channel, int rssi,
                     double lat, double lon, double altM, double accM) {
-  if (!sdOk || !logFile) return;
+  if (!sdOk || !logFile) return false;
 
-  // Save-file blacklist: drop before dedup so a blacklisted BSSID never occupies
+  // Network whitelist: skip logging any SSID the user has explicitly listed
+  // (e.g. their own home/work network). Exact, case-sensitive match against
+  // up to 10 configured entries; empty slots are never matched, so a blank
+  // SSID (hidden network) is never accidentally filtered by an unused slot.
+  if (cfgSsidWhitelisted(ssid)) return false;
+
+  // MAC blacklist: drop before dedup so a blacklisted BSSID never occupies
   // a dedup-ring slot. Covers local scans and mesh-forwarded node observations.
-  if (cfgBlacklistedSsid(ssid.c_str())) return;
   if (mac.length() >= 17) {
     uint8_t bl[6];
     parseBda(mac.c_str(), bl);
-    if (cfgBlacklistedMac(bl)) return;
+    if (cfgBlacklistedMac(bl)) return false;
   }
 
   // Suppress repeat sightings of the same BSSID (log-once, see gWifiSeen).
@@ -268,48 +353,52 @@ void appendWigleRow(const String& mac, const String& ssid, const String& auth,
     if (!gWifiSeen) gWifiSeen = new BleDedupe(cfg.bleMaxResults);
     uint8_t bssid[6];
     parseBda(mac.c_str(), bssid);
-    if (!gWifiSeen->shouldEmit(bssid, 0)) return;
+    if (!gWifiSeen->shouldEmit(bssid, 0)) return false;
   }
 
   // Rotate CSV before it exceeds the WDGoWars 15 MB upload limit
   if (csvRowCount >= CSV_MAX_ROWS) {
     Serial.println("[SD] CSV row limit reached, rotating log file");
     closeLogFile();
-    if (!openLogFile()) return;
+    if (!openLogFile()) return false;
   }
 
-  String safeSsid = ssid;
-  safeSsid.replace("\"", "\"\"");
-
-  String line;
-  line.reserve(256);
-  line += mac; line += ",";
-  line += "\""; line += safeSsid; line += "\",";
-  line += auth; line += ",";
-  line += firstSeen; line += ",";
-  line += String(channel); line += ",";
   // Frequency in MHz derived from channel number (WiGLE 1.6 requirement)
   uint32_t freq = 0;
   if      (channel >= 1  && channel <= 13) freq = 2407u + (uint32_t)channel * 5;
   else if (channel == 14)                  freq = 2484u;
   else if (channel >= 32)                  freq = 5000u + (uint32_t)channel * 5;
-  line += String(freq); line += ",";
-  line += String(rssi); line += ",";
-  line += String(lat, 6); line += ",";
-  line += String(lon, 6); line += ",";
-  line += String(altM, 1); line += ",";
-  line += String(accM, 1); line += ",";
-  line += ",,WIFI"; // RCOIs (empty), MfgrId (empty), Type
 
-  writeCsvLine(line);
+  // Build the row into fixed stack buffers instead of chaining Arduino
+  // String concatenation (each `+=` above used to allocate/copy/free on the
+  // heap). This runs once per scan result and can fire hundreds of times
+  // per batch in dense areas, so per-row heap churn adds up fast.
+  char safeSsid[70];  // SSID is at most 32 bytes; worst case (all quotes) doubles to 64
+  csvEscapeQuotes(ssid, safeSsid, sizeof(safeSsid));
+
+  char line[256];
+  int len = snprintf(line, sizeof(line),
+                      "%s,\"%s\",%s,%s,%d,%u,%d,%.6f,%.6f,%.1f,%.1f,,,WIFI",
+                      mac.c_str(), safeSsid, auth.c_str(), firstSeen.c_str(),
+                      channel, (unsigned)freq, rssi, lat, lon, altM, accM);
+  if (len < 0) {
+    Serial.println("[SD] appendWigleRow: encoding error, row skipped");
+    return false;
+  }
+  if ((size_t)len >= sizeof(line)) {
+    Serial.printf("[SD] appendWigleRow: row truncated (needed %d bytes, buffer %u) — check SSID\n",
+                  len, (unsigned)sizeof(line));
+  }
+
+  return writeCsvLine(line, (size_t)len);
 }
 
 // Shared row writer: handles silent-write-failure recovery and the throttled
 // flush cadence for every CSV row, whatever its Type. Both appendWigleRow and
 // appendBleRow funnel through here so they share one flush timer (they write to
 // the same file) and one recovery path.
-static void writeCsvLine(const String& line) {
-  if (!sdOk || !logFile) return;
+static bool writeCsvLine(const char* line, size_t len) {
+  if (!sdOk || !logFile) return false;
 
   size_t written = logFile.println(line);
   csvRowCount++;
@@ -317,7 +406,7 @@ static void writeCsvLine(const String& line) {
   // Detect silent write failure — if println() returns 0 for a non-empty line,
   // the SD card or file handle is broken. Attempt to reopen the log file once;
   // if that also fails, mark SD as unusable until next boot.
-  if (written == 0 && line.length() > 0) {
+  if (written == 0 && len > 0) {
     static uint8_t consecFails = 0;
     consecFails++;
     Serial.printf("[SD] Write failed (%u consecutive)\n", consecFails);
@@ -333,21 +422,27 @@ static void writeCsvLine(const String& line) {
         sdOk = false;
       }
     }
-    return;
+    return false;
   }
 
-  // Flush less often to avoid stalls (SD writes can block hard)
+  // Flush less often to avoid stalls (SD writes can block hard). Threshold
+  // tightened from 25 to 16 lines so large batches get broken into smaller
+  // chunks; yield() after each flush gives WiFi/GPS/web-server/watchdog a
+  // chance to run between chunks instead of only after the whole batch.
   static uint32_t lastFlushMs = 0;
   static uint32_t linesSinceFlush = 0;
 
   linesSinceFlush++;
 
   uint32_t nowMs = millis();
-  if (linesSinceFlush >= 25 || (nowMs - lastFlushMs) >= 2000) {
+  if (linesSinceFlush >= 16 || (nowMs - lastFlushMs) >= 2000) {
     logFile.flush();
+    yield();
     lastFlushMs = nowMs;
     linesSinceFlush = 0;
   }
+
+  return true;
 }
 
 void appendBleRow(const String& bda, const String& name, uint8_t addrType,
@@ -356,9 +451,9 @@ void appendBleRow(const String& bda, const String& name, uint8_t addrType,
                   const String& serviceUuids, uint16_t mfgrId) {
   if (!sdOk || !logFile) return;
 
-  // Save-file blacklist: BLE name is matched against the same SSID list, the BDA
-  // against the MAC list. Exact match (see Blacklist.h).
-  if (cfgBlacklistedSsid(name.c_str())) return;
+  // BLE name is matched against the same network whitelist as Wi-Fi SSIDs, the
+  // BDA against the MAC blacklist (see Blacklist.h). Both exact match.
+  if (cfgSsidWhitelisted(name)) return;
   {
     uint8_t bl[6];
     parseBda(bda.c_str(), bl);
@@ -370,7 +465,7 @@ void appendBleRow(const String& bda, const String& name, uint8_t addrType,
   std::string line = formatBleRow(bda.c_str(), name.c_str(), addrType,
                                   firstSeen.c_str(), channel, rssi, lat, lon,
                                   altM, accM, serviceUuids.c_str(), mfgrId);
-  writeCsvLine(String(line.c_str()));
+  writeCsvLine(line.c_str(), line.length());
 }
 
 void writeBleRowsFromObs(const std::vector<BleObservation>& obs) {

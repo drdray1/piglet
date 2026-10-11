@@ -8,6 +8,24 @@
 static const char*     WDGWARS_HOST = "wdgwars.pl";
 static const uint16_t  WDGWARS_PORT = 443;
 
+// ---- WDGoWars async job tracking ----
+// A 202 response only means the CSV was received and queued for import —
+// it does NOT mean the server has finished processing it. Blocking the
+// upload loop for up to 45 s per file waiting on that made both WDGoWars
+// and WiGLE uploads (which run right after it, for the same file) look
+// hung even though the file had already reached the server. Instead, the
+// job is queued here and checked opportunistically from loop() via
+// wdgwarsServicePendingJobs(), without blocking anything.
+struct WdgwarsPendingJob {
+  int      jobId;
+  String   filename;
+  uint32_t queuedAtMs;
+  uint32_t lastCheckMs;
+};
+static std::vector<WdgwarsPendingJob> wdgwarsPendingJobs;
+static const uint32_t WDGWARS_JOB_CHECK_INTERVAL_MS = 4000;            // min gap between checks
+static const uint32_t WDGWARS_JOB_MAX_AGE_MS        = 5UL * 60UL * 1000UL; // give up after 5 min
+
 // ---- Token test ----
 
 bool wigleTestToken() {
@@ -151,12 +169,20 @@ bool uploadFileToWigle(const String& path) {
     return false;
   }
   if (!SD.exists(path)) {
-    Serial.println("[WiGLE] File does not exist on SD");
-    uploadLastResult = "File missing";
-    return false;
+    Serial.println("[WiGLE] File missing -- attempting SD recovery");
+    if (!sdTryRecover() || !SD.exists(path)) {
+      Serial.println("[WiGLE] File does not exist on SD");
+      uploadLastResult = "File missing";
+      return false;
+    }
+    Serial.println("[WiGLE] SD recovered -- file found");
   }
 
   File f = SD.open(path, FILE_READ);
+  if (!f) {
+    Serial.println("[WiGLE] Failed to open file -- attempting SD recovery");
+    if (sdTryRecover()) f = SD.open(path, FILE_READ);
+  }
   if (!f) {
     Serial.println("[WiGLE] Failed to open file");
     uploadLastResult = "Open fail";
@@ -176,7 +202,8 @@ bool uploadFileToWigle(const String& path) {
 
   uint32_t fileSize = f.size();
   uint32_t contentLen = (uint32_t)pre.length() + fileSize + (uint32_t)post.length();
-  
+  Serial.printf("[WiGLE] File size: %.2f MB (%u bytes)\n", fileSize / (1024.0 * 1024.0), (unsigned)fileSize);
+
   WiFiClientSecure client;
   client.setInsecure();
   client.setTimeout(25000);
@@ -193,6 +220,8 @@ bool uploadFileToWigle(const String& path) {
   // Retry TLS connect
   bool connected = false;
   for (int attempt = 1; attempt <= 3; attempt++) {
+    Serial.printf("[WiGLE] Free heap before connect (attempt %d/3): %u bytes\n",
+                  attempt, (unsigned)ESP.getFreeHeap());
     if (client.connect(WIGLE_HOST, WIGLE_PORT)) { 
       connected = true;
       break;
@@ -221,15 +250,29 @@ bool uploadFileToWigle(const String& path) {
   // Body
   client.print(pre);
 
-  // Stream the file
+  // Stream the file, tracking actual bytes sent so a short/failed SD read
+  // (e.g. SD card under stress) is detected and aborted cleanly instead of
+  // silently sending a body shorter than the Content-Length already sent.
+  uint32_t fileSent = 0;
   uint8_t buf[1024];
   while (true) {
     int n = f.read(buf, sizeof(buf));
     if (n <= 0) break;
-    client.write(buf, n);
+    size_t w = client.write(buf, n);
+    fileSent += (uint32_t)w;
+    if (w != (size_t)n) break;  // short write -- socket/SD trouble, stop here
     yield();
   }
   f.close();
+
+  if (fileSent != fileSize) {
+    client.stop();
+    uploadLastResult = "Read/write error (body short)";
+    Serial.printf("[WiGLE] Body incomplete: sent %u of %u bytes -- aborting\n",
+                  (unsigned)fileSent, (unsigned)fileSize);
+    return false;
+  }
+
   client.print(post);
   client.flush();
 
@@ -243,6 +286,7 @@ bool uploadFileToWigle(const String& path) {
   if (!client.available()) {
     client.stop();
     uploadLastResult = "No response";
+    Serial.println("[WiGLE] No response from server (connection closed or timed out)");
     return false;
   }
 
@@ -274,6 +318,7 @@ bool uploadFileToWigle(const String& path) {
   }
 
   uploadLastResult = "Upload failed (" + String(code) + ")";
+  Serial.printf("[WiGLE] Upload FAILED HTTP %d\n", code);
   return false;
 }
 
@@ -383,11 +428,19 @@ bool uploadFileToWdgwars(const String& path) {
     return false;
   }
   if (!SD.exists(path)) {
-    Serial.println("[WDGWars] File does not exist");
-    return false;
+    Serial.println("[WDGWars] File does not exist -- attempting SD recovery");
+    if (!sdTryRecover() || !SD.exists(path)) {
+      Serial.println("[WDGWars] File does not exist");
+      return false;
+    }
+    Serial.println("[WDGWars] SD recovered -- file found");
   }
 
   File f = SD.open(path, FILE_READ);
+  if (!f) {
+    Serial.println("[WDGWars] Failed to open file -- attempting SD recovery");
+    if (sdTryRecover()) f = SD.open(path, FILE_READ);
+  }
   if (!f) {
     Serial.println("[WDGWars] Failed to open file");
     return false;
@@ -405,6 +458,7 @@ bool uploadFileToWdgwars(const String& path) {
 
   uint32_t fileSize   = f.size();
   uint32_t contentLen = (uint32_t)pre.length() + fileSize + (uint32_t)post.length();
+  Serial.printf("[WDGWars] File size: %.2f MB (%u bytes)\n", fileSize / (1024.0 * 1024.0), (unsigned)fileSize);
 
   WiFiClientSecure client;
   client.setInsecure();
@@ -413,6 +467,8 @@ bool uploadFileToWdgwars(const String& path) {
 
   bool connected = false;
   for (int attempt = 1; attempt <= 3; attempt++) {
+    Serial.printf("[WDGWars] Free heap before connect (attempt %d/3): %u bytes\n",
+                  attempt, (unsigned)ESP.getFreeHeap());
     if (client.connect(WDGWARS_HOST, WDGWARS_PORT)) {
       connected = true;
       break;
@@ -521,7 +577,10 @@ bool uploadFileToWdgwars(const String& path) {
 
   Serial.printf("[WDGWars] HTTP %d  body: %s\n", code, body.substring(0, 100).c_str());
 
-  // V2 API: HTTP 202 Accepted — async job submitted
+  // V2 API: HTTP 202 Accepted — file received and queued for processing.
+  // Report success immediately instead of blocking here for up to 45 s;
+  // the job result is checked later in the background (see
+  // wdgwarsServicePendingJobs() / wdgwarsDrainPendingJobs() below).
   if (code == 202) {
     // Extract job_id from {"ok":true,"job_id":42,...}
     int jobId = 0;
@@ -532,57 +591,13 @@ bool uploadFileToWdgwars(const String& path) {
       Serial.println("[WDGWars] 202 but no job_id in response");
       return false;
     }
-    Serial.printf("[WDGWars] Job %d submitted, polling for result...\n", jobId);
-    String jobPath = String("/api/v2/upload-job/") + String(jobId);
 
-    // Poll up to 15 times with 3 s intervals (45 s max total)
-    for (int poll = 1; poll <= 15; poll++) {
-      delay(3000); yield();
-
-      WiFiClientSecure pc;
-      pc.setInsecure(); pc.setTimeout(15000);
-      if (!pc.connect(WDGWARS_HOST, WDGWARS_PORT)) {
-        Serial.printf("[WDGWars] Poll %d: connect fail, retrying\n", poll);
-        continue;
-      }
-      pc.print("GET " + jobPath + " HTTP/1.0\r\n");
-      pc.print(String("Host: ") + WDGWARS_HOST + "\r\n");
-      pc.print(String("X-API-Key: ") + cfg.wdgwarsApiKey + "\r\n");
-      pc.print("Connection: close\r\n\r\n");
-
-      uint32_t pw = millis();
-      while (!pc.available() && pc.connected() && (millis() - pw) < 10000) { delay(100); yield(); }
-      if (!pc.available()) { pc.stop(); continue; }
-
-      pc.readStringUntil('\n');  // skip HTTP status line
-      String pb = ""; bool pInBody = false;
-      while (pc.connected() || pc.available()) {
-        String ln = pc.readStringUntil('\n'); ln.trim();
-        if (!pInBody) { if (ln.length() == 0) pInBody = true; }
-        else { pb += ln; if (pb.length() > 512) break; }
-      }
-      pc.stop();
-      Serial.printf("[WDGWars] Poll %d: %s\n", poll, pb.substring(0, 80).c_str());
-
-      if (pb.indexOf("\"done\"") >= 0) {
-        // Extract imported count from result object
-        int imp = 0;
-        int ii = pb.indexOf("\"imported\":");
-        if (ii >= 0) imp = pb.substring(ii + 11).toInt();
-        uploadLastResult = "WDGW OK (" + String(imp) + " net)";
-        Serial.printf("[WDGWars] Job %d done — imported: %d\n", jobId, imp);
-        return true;
-      }
-      if (pb.indexOf("\"failed\"") >= 0) {
-        uploadLastResult = "WDGW: job failed";
-        Serial.printf("[WDGWars] Job %d failed\n", jobId);
-        return false;
-      }
-      // status still "processing" — keep polling
-    }
-    uploadLastResult = "WDGW: poll timeout";
-    Serial.printf("[WDGWars] Job %d: no result after 45s\n", jobId);
-    return false;
+    uint32_t nowMs = millis();
+    wdgwarsPendingJobs.push_back({ jobId, filename, nowMs, nowMs });
+    uploadLastResult = "WDGW: queued (job " + String(jobId) + ")";
+    Serial.printf("[WDGWars] Job %d submitted for %s — result will be checked in background\n",
+                  jobId, filename.c_str());
+    return true;
   }
 
   uploadLastResult = "WDGW fail (" + String(code) + ")";
@@ -590,12 +605,141 @@ bool uploadFileToWdgwars(const String& path) {
   return false;
 }
 
+// ---- WDGoWars background job status check ----
+// Does the actual work of checking a single pending job: one short-lived
+// HTTPS GET, no retries. Removes the job from the queue once it resolves
+// (done/failed) or once it has been pending longer than
+// WDGWARS_JOB_MAX_AGE_MS. Returns true if it made a network attempt (or
+// gave up on an aged-out job), so callers can pace successive checks.
+static bool wdgwarsCheckOnePendingJob() {
+  if (wdgwarsPendingJobs.empty()) return false;
+  if (WiFi.status() != WL_CONNECTED) return false;
+
+  uint32_t nowMs = millis();
+
+  // Find the least-recently-checked job that's due for a check
+  int idx = -1;
+  for (size_t i = 0; i < wdgwarsPendingJobs.size(); i++) {
+    if (nowMs - wdgwarsPendingJobs[i].lastCheckMs >= WDGWARS_JOB_CHECK_INTERVAL_MS) {
+      idx = (int)i;
+      break;
+    }
+  }
+  if (idx < 0) return false;
+
+  WdgwarsPendingJob job = wdgwarsPendingJobs[idx];
+
+  // Give up on jobs that have been pending too long
+  if (nowMs - job.queuedAtMs > WDGWARS_JOB_MAX_AGE_MS) {
+    Serial.printf("[WDGWars] Job %d (%s): giving up after %lus with no result\n",
+                  job.jobId, job.filename.c_str(),
+                  (unsigned long)(WDGWARS_JOB_MAX_AGE_MS / 1000));
+    wdgwarsPendingJobs.erase(wdgwarsPendingJobs.begin() + idx);
+    return true;
+  }
+
+  wdgwarsPendingJobs[idx].lastCheckMs = nowMs;
+
+  WiFiClientSecure pc;
+  pc.setInsecure();
+  pc.setTimeout(8000);
+  if (!pc.connect(WDGWARS_HOST, WDGWARS_PORT)) return true;
+
+  String jobPath = String("/api/v2/upload-job/") + String(job.jobId);
+  pc.print("GET " + jobPath + " HTTP/1.0\r\n");
+  pc.print(String("Host: ") + WDGWARS_HOST + "\r\n");
+  pc.print(String("X-API-Key: ") + cfg.wdgwarsApiKey + "\r\n");
+  pc.print("Connection: close\r\n\r\n");
+
+  uint32_t pw = millis();
+  while (!pc.available() && pc.connected() && (millis() - pw) < 6000) { delay(50); yield(); }
+  if (!pc.available()) { pc.stop(); return true; }
+
+  pc.readStringUntil('\n');  // skip HTTP status line
+  String pb = ""; bool pInBody = false;
+  while (pc.connected() || pc.available()) {
+    String ln = pc.readStringUntil('\n'); ln.trim();
+    if (!pInBody) { if (ln.length() == 0) pInBody = true; }
+    else { pb += ln; if (pb.length() > 512) break; }
+  }
+  pc.stop();
+
+  if (pb.indexOf("\"done\"") >= 0) {
+    int imp = 0;
+    int ii = pb.indexOf("\"imported\":");
+    if (ii >= 0) imp = pb.substring(ii + 11).toInt();
+    Serial.printf("[WDGWars] Job %d (%s) done — imported: %d\n",
+                  job.jobId, job.filename.c_str(), imp);
+    wdgwarsPendingJobs.erase(wdgwarsPendingJobs.begin() + idx);
+  } else if (pb.indexOf("\"failed\"") >= 0) {
+    Serial.printf("[WDGWars] Job %d (%s) FAILED server-side\n",
+                  job.jobId, job.filename.c_str());
+    wdgwarsPendingJobs.erase(wdgwarsPendingJobs.begin() + idx);
+  }
+  // else still "processing" — leave queued, checked again later
+
+  return true;
+}
+
+// Call periodically from loop(). Internally rate-limited so it never does
+// more than one short network round-trip per call.
+void wdgwarsServicePendingJobs() {
+  static uint32_t lastRunMs = 0;
+  uint32_t nowMs = millis();
+  if (nowMs - lastRunMs < WDGWARS_JOB_CHECK_INTERVAL_MS) return;
+  lastRunMs = nowMs;
+  wdgwarsCheckOnePendingJob();
+}
+
+// Best-effort: keep checking pending jobs back-to-back for up to budgetMs.
+// Intended to be called right before intentionally dropping the STA
+// connection (e.g. autoStartAfterUpload or entering mesh Core mode) so
+// quick jobs still get confirmed instead of being silently abandoned.
+void wdgwarsDrainPendingJobs(uint32_t budgetMs) {
+  if (wdgwarsPendingJobs.empty()) return;
+
+  // Force every queued job to be immediately eligible for a check.
+  for (auto& j : wdgwarsPendingJobs) j.lastCheckMs = 0;
+
+  uint32_t start = millis();
+  while (!wdgwarsPendingJobs.empty() && (millis() - start) < budgetMs) {
+    if (!wdgwarsCheckOnePendingJob()) break;  // WiFi down or nothing due yet
+    delay(200);
+    yield();
+  }
+
+  if (!wdgwarsPendingJobs.empty()) {
+    Serial.printf("[WDGWars] %u job(s) still pending — will not be confirmed (STA disconnecting)\n",
+                  (unsigned)wdgwarsPendingJobs.size());
+  }
+}
+
 // ---- Empty-file guard ----
 // Returns true if the CSV contains at least one data row beyond the two
-// mandatory WiGLE header lines.  Opens, reads two lines, checks for more.
-static bool csvHasDataRows(const String& path) {
+// mandatory WiGLE header lines. Opens, reads two lines, checks for more.
+// `outSize` (optional) receives the file's byte size for diagnostic logging.
+//
+// IMPORTANT: if the file can't even be opened, this returns true ("assume it
+// has data") rather than false. Callers only delete a file when this returns
+// false, so a transient SD/SPI error must never look identical to "verified
+// empty" -- that conflation previously caused real, non-empty files to be
+// deleted en masse whenever the SD card hit a rough patch mid-session.
+static bool csvHasDataRows(const String& path, uint32_t* outSize = nullptr) {
+  if (outSize) *outSize = 0;
+
   File f = SD.open(path, FILE_READ);
-  if (!f) return false;
+  if (!f) {
+    Serial.printf("[SD] csvHasDataRows: could not open %s -- attempting SD recovery\n",
+                  pathBasename(path).c_str());
+    if (sdTryRecover()) f = SD.open(path, FILE_READ);
+  }
+  if (!f) {
+    Serial.printf("[SD] csvHasDataRows: could not open %s -- assuming it HAS data (not deleting)\n",
+                  pathBasename(path).c_str());
+    return true;
+  }
+
+  if (outSize) *outSize = f.size();
 
   // Skip the two header lines
   for (int i = 0; i < 2; i++) {
@@ -630,9 +774,12 @@ void deleteEmptyCsvs() {
   root.close();
 
   for (const String& path : toDelete) {
-    if (!csvHasDataRows(path)) {
-      Serial.printf("[CLEANUP] Empty CSV, deleting: %s\n", pathBasename(path).c_str());
-      SD.remove(path);
+    uint32_t sz = 0;
+    if (!csvHasDataRows(path, &sz)) {
+      Serial.printf("[CLEANUP] Empty CSV (%u bytes), deleting: %s\n", (unsigned)sz, pathBasename(path).c_str());
+      if (!SD.remove(path)) {
+        Serial.printf("[CLEANUP] WARNING: SD.remove failed for %s -- file left in place\n", pathBasename(path).c_str());
+      }
     }
   }
 }
@@ -697,15 +844,23 @@ uint32_t uploadAllCsvsToWigle(int maxFiles) {
   for (size_t i = 0; i < paths.size(); i++) {
     uploadCurrentFile = paths[i];
     updateOLED(0);
+    Serial.printf("[UPLOAD] File %u/%u: %s (heap free: %u bytes)\n",
+                  (unsigned)(i + 1), (unsigned)paths.size(),
+                  pathBasename(paths[i]).c_str(), (unsigned)ESP.getFreeHeap());
 
     // Guard: skip and delete header-only files (no scan data worth uploading)
-    if (!csvHasDataRows(paths[i])) {
-      Serial.printf("[UPLOAD] Empty CSV (no data rows), deleting: %s\n",
-                    pathBasename(paths[i]).c_str());
-      SD.remove(paths[i]);
-      uploadDoneFiles++;
-      updateOLED(0);
-      continue;
+    {
+      uint32_t emptySz = 0;
+      if (!csvHasDataRows(paths[i], &emptySz)) {
+        Serial.printf("[UPLOAD] Empty CSV (%u bytes, no data rows), deleting: %s\n",
+                      (unsigned)emptySz, pathBasename(paths[i]).c_str());
+        if (!SD.remove(paths[i])) {
+          Serial.printf("[UPLOAD] WARNING: SD.remove failed for %s -- file left in place\n", pathBasename(paths[i]).c_str());
+        }
+        uploadDoneFiles++;
+        updateOLED(0);
+        continue;
+      }
     }
 
     // Step 1: WDGoWars first (if API key configured)
@@ -804,15 +959,23 @@ uint32_t uploadAllCsvsToWdgwars(int maxFiles) {
   for (size_t i = 0; i < paths.size(); i++) {
     uploadCurrentFile = paths[i];
     updateOLED(0);
+    Serial.printf("[UPLOAD] File %u/%u: %s (heap free: %u bytes)\n",
+                  (unsigned)(i + 1), (unsigned)paths.size(),
+                  pathBasename(paths[i]).c_str(), (unsigned)ESP.getFreeHeap());
 
     // Guard: skip and delete header-only files
-    if (!csvHasDataRows(paths[i])) {
-      Serial.printf("[UPLOAD] Empty CSV (no data rows), deleting: %s\n",
-                    pathBasename(paths[i]).c_str());
-      SD.remove(paths[i]);
-      uploadDoneFiles++;
-      updateOLED(0);
-      continue;
+    {
+      uint32_t emptySz = 0;
+      if (!csvHasDataRows(paths[i], &emptySz)) {
+        Serial.printf("[UPLOAD] Empty CSV (%u bytes, no data rows), deleting: %s\n",
+                      (unsigned)emptySz, pathBasename(paths[i]).c_str());
+        if (!SD.remove(paths[i])) {
+          Serial.printf("[UPLOAD] WARNING: SD.remove failed for %s -- file left in place\n", pathBasename(paths[i]).c_str());
+        }
+        uploadDoneFiles++;
+        updateOLED(0);
+        continue;
+      }
     }
 
     bool ok = uploadFileToWdgwars(paths[i]);

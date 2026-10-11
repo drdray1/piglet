@@ -5,9 +5,10 @@
 // the per-branch validation guards — over a small fixture struct, exactly as
 // test_node_role.cpp:116 mirrors the parse+save round-trip. The branch bodies
 // call the same pure helpers the firmware does (roleFromStr / parseMac12 /
-// nodeRoleUpsert / blacklist*), so a drift in routing or guard logic shows up here.
+// nodeRoleUpsert / blacklistMac*), so a drift in routing or guard logic shows up here.
 #include "doctest.h"
 #include <string>
+#include <cstdlib>
 #include "NodeRole.h"
 #include "Blacklist.h"
 
@@ -20,8 +21,10 @@ struct CfgFixture {
   uint8_t       nodeRoleCount = 0;
   BlacklistMac  blacklistMacs[CFG_MAX_BLACKLIST];
   uint8_t       blacklistMacCount = 0;
-  BlacklistSsid blacklistSsids[CFG_MAX_BLACKLIST];
-  uint8_t       blacklistSsidCount = 0;
+  std::string   ssidWhitelist[10];
+  uint32_t      sdMaxSpiHz = 20000000;
+  bool          autoStartAfterUpload = false;
+  bool          uploadOnNetworkSeen  = true;
 };
 
 // Byte-for-byte mirror of the new cfgAssignKV branches (TDongleC5_Piglet.ino).
@@ -38,9 +41,22 @@ void assignKV(CfgFixture& cfg, const std::string& k, const std::string& v) {
       nodeRoleUpsert(cfg.nodeRoles, &cfg.nodeRoleCount, CFG_MAX_NODE_ROLES, mac, role);
   } else if (k == "blacklistMac") {
     blacklistMacAdd(cfg.blacklistMacs, &cfg.blacklistMacCount, CFG_MAX_BLACKLIST, v.c_str());
-  } else if (k == "blacklistSsid") {
-    blacklistSsidAdd(cfg.blacklistSsids, &cfg.blacklistSsidCount, CFG_MAX_BLACKLIST, v.c_str());
+  } else if (k == "sdMaxSpiHz") {
+    long hz = atol(v.c_str());
+    if (hz >= 400000 && hz <= 40000000) cfg.sdMaxSpiHz = (uint32_t)hz;
+  } else if (k.rfind("ssidWhitelist", 0) == 0) {  // k.startsWith("ssidWhitelist")
+    int idx = atoi(k.substr(13).c_str());          // 1-indexed in the file/UI
+    if (idx >= 1 && idx <= 10) cfg.ssidWhitelist[idx - 1] = v;  // empty clears the slot
+  } else if (k == "autoStartAfterUpload") {
+    cfg.autoStartAfterUpload = (v == "true" || v == "1");
+  } else if (k == "uploadOnNetworkSeen") {
+    cfg.uploadOnNetworkSeen = (v == "true" || v == "1");
   }
+}
+
+// Mirror of cfgEnforceMutualExclusion(), run after load and after a web-UI save.
+void enforceMutualExclusion(CfgFixture& cfg) {
+  if (cfg.autoStartAfterUpload && cfg.uploadOnNetworkSeen) cfg.uploadOnNetworkSeen = false;
 }
 
 }  // namespace
@@ -105,16 +121,16 @@ TEST_CASE("node. prefix extraction (substring(5)) takes exactly the MAC hex") {
   CHECK(roleForMacIn(cfg.nodeRoles, cfg.nodeRoleCount, m, NODE_ROLE_WIFI) == NODE_ROLE_BOTH);
 }
 
-TEST_CASE("blacklistMac / blacklistSsid route to their tables and are findable") {
+TEST_CASE("blacklistMac routes to its table and is findable") {
   CfgFixture cfg;
 
   assignKV(cfg, "blacklistMac", "AA:BB:CC:DD:EE:FF  # My phone");
   assignKV(cfg, "blacklistMac", "112233445566");        // colons optional
+  // The fork's old SSID blacklist key is gone: it must fall through untouched.
   assignKV(cfg, "blacklistSsid", "MyHomeNet # home wifi");
-  assignKV(cfg, "blacklistSsid", "iPhone");
 
   CHECK(cfg.blacklistMacCount == 2);
-  CHECK(cfg.blacklistSsidCount == 2);
+  for (auto& slot : cfg.ssidWhitelist) CHECK(slot.empty());
 
   uint8_t a[6]; REQUIRE(parseMacLoose("AA:BB:CC:DD:EE:FF", a));
   uint8_t b[6]; REQUIRE(parseMacLoose("112233445566", b));
@@ -122,11 +138,44 @@ TEST_CASE("blacklistMac / blacklistSsid route to their tables and are findable")
   CHECK(blacklistHasMac(cfg.blacklistMacs, cfg.blacklistMacCount, a));
   CHECK(blacklistHasMac(cfg.blacklistMacs, cfg.blacklistMacCount, b));
   CHECK_FALSE(blacklistHasMac(cfg.blacklistMacs, cfg.blacklistMacCount, miss));
+}
 
-  // SSID match is case-insensitive whole-string.
-  CHECK(blacklistHasSsid(cfg.blacklistSsids, cfg.blacklistSsidCount, "MYHOMENET"));
-  CHECK(blacklistHasSsid(cfg.blacklistSsids, cfg.blacklistSsidCount, "iphone"));
-  CHECK_FALSE(blacklistHasSsid(cfg.blacklistSsids, cfg.blacklistSsidCount, "iPhone 14"));
+TEST_CASE("ssidWhitelist1..10 map to slots 0..9; out-of-range indexes are ignored") {
+  CfgFixture cfg;
+  assignKV(cfg, "ssidWhitelist1", "MyHomeNet");
+  assignKV(cfg, "ssidWhitelist10", "Office WiFi");
+  assignKV(cfg, "ssidWhitelist0", "nope");
+  assignKV(cfg, "ssidWhitelist11", "nope");
+  assignKV(cfg, "ssidWhitelist", "nope");       // no index -> toInt() == 0
+  CHECK(cfg.ssidWhitelist[0] == "MyHomeNet");
+  CHECK(cfg.ssidWhitelist[9] == "Office WiFi");
+  for (int i = 1; i < 9; i++) CHECK(cfg.ssidWhitelist[i].empty());
+
+  // Saving a slot blank from the web UI clears it.
+  assignKV(cfg, "ssidWhitelist1", "");
+  CHECK(cfg.ssidWhitelist[0].empty());
+}
+
+TEST_CASE("sdMaxSpiHz: accepted inside 400 kHz - 40 MHz, otherwise left at the default") {
+  CfgFixture cfg;
+  assignKV(cfg, "sdMaxSpiHz", "8000000");
+  CHECK(cfg.sdMaxSpiHz == 8000000u);
+  assignKV(cfg, "sdMaxSpiHz", "100000");     // too slow
+  assignKV(cfg, "sdMaxSpiHz", "80000000");   // too fast
+  assignKV(cfg, "sdMaxSpiHz", "fast");       // not a number
+  CHECK(cfg.sdMaxSpiHz == 8000000u);
+}
+
+TEST_CASE("autoStartAfterUpload forces uploadOnNetworkSeen off; alone it stays on") {
+  CfgFixture cfg;
+  enforceMutualExclusion(cfg);
+  CHECK(cfg.uploadOnNetworkSeen);            // default on, autoStart off
+
+  assignKV(cfg, "autoStartAfterUpload", "true");
+  assignKV(cfg, "uploadOnNetworkSeen", "true");
+  enforceMutualExclusion(cfg);
+  CHECK(cfg.autoStartAfterUpload);
+  CHECK_FALSE(cfg.uploadOnNetworkSeen);
 }
 
 TEST_CASE("full mini-config parses into the expected counts and lookups") {
@@ -136,7 +185,7 @@ TEST_CASE("full mini-config parses into the expected counts and lookups") {
     {"node.AABBCCDDEE01", "wifi"},
     {"node.AABBCCDDEE02", "both"},
     {"blacklistMac", "38:44:BE:A4:02:A4 # core"},
-    {"blacklistSsid", "Net#7"},               // '#' mid-name is part of the SSID
+    {"ssidWhitelist2", "Net#7"},              // '#' mid-name is part of the SSID
     {"unknownKey", "ignored"},                // unrelated key falls through
   };
   for (auto& l : lines) assignKV(cfg, l.k, l.v);
@@ -144,7 +193,6 @@ TEST_CASE("full mini-config parses into the expected counts and lookups") {
   CHECK(cfg.nodeDefaultRole == NODE_ROLE_BLE);
   CHECK(cfg.nodeRoleCount == 2);
   CHECK(cfg.blacklistMacCount == 1);
-  CHECK(cfg.blacklistSsidCount == 1);
 
   // Unlisted MAC resolves to the configured default (ble), listed ones to theirs.
   uint8_t listed[6]; REQUIRE(parseMac12("AABBCCDDEE01", listed));
@@ -152,6 +200,6 @@ TEST_CASE("full mini-config parses into the expected counts and lookups") {
   CHECK(roleForMacIn(cfg.nodeRoles, cfg.nodeRoleCount, listed, cfg.nodeDefaultRole) == NODE_ROLE_WIFI);
   CHECK(roleForMacIn(cfg.nodeRoles, cfg.nodeRoleCount, other,  cfg.nodeDefaultRole) == NODE_ROLE_BLE);
 
-  // The '#'-containing SSID survived as a whole-name entry (whitespace-boundary rule).
-  CHECK(blacklistHasSsid(cfg.blacklistSsids, cfg.blacklistSsidCount, "Net#7"));
+  // The '#'-containing SSID survived as a whole-name entry.
+  CHECK(cfg.ssidWhitelist[1] == "Net#7");
 }

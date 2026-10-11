@@ -24,6 +24,25 @@ static const uint32_t NODE_SCAN_DWELL_MS  = 80;    // ms per channel (JCMK CHANN
 static const uint32_t NODE_ADMIN_WIN_MS   = 500;   // ch-6 window after each full cycle
 #define JCMK_TEXT_MAX 200
 
+// ---- Piglet-to-Piglet identification + transmit-slot scheduling ----
+// A short marker carried in the otherwise-always-empty text/len fields of the
+// existing CORE_REQUEST/CORE_REPLY/HEARTBEAT messages. Neither real JCMK
+// hardware nor Biscuit nodes look at this payload, so it's fully backward
+// compatible; it only ever activates the new scheduling path when BOTH sides
+// of a pairing are confirmed to be genuine Piglet devices.
+static const char*   PIGLET_MARKER     = "PIGLET1";
+static const uint8_t PIGLET_MARKER_LEN = 7;
+
+// Deterministic transmit-slot width for Piglet-to-Piglet nodes. Each
+// confirmed-Piglet node gets an exclusive [slotIndex*SLOT_MS, +SLOT_MS) window
+// within a repeating cycle (cycle length = SLOT_MS * active-Piglet-node-count),
+// so scan results are sent without colliding with other nodes' transmissions.
+static const uint32_t JCMK_SLOT_MS = 200;
+
+// If a Node hasn't heard anything from its Core in this long, assume it's gone
+// and return to searching (mirrors Biscuit's own CORE_TIMEOUT_MS behavior).
+static const uint32_t JCMK_CORE_TIMEOUT_MS = 30000;
+
 enum JcmkMsgType : uint8_t {
   JCMK_MSG_CORE_REQUEST = 1,
   JCMK_MSG_CORE_REPLY   = 2,
@@ -89,8 +108,20 @@ static uint8_t jcmkRole   = NODE_ROLE_BOTH;  // task assigned by Core (wifi/ble/
 uint32_t jcmkNetworksFound = 0;
 uint32_t jcmkSentCount   = 0;
 uint32_t jcmkBleSentCount = 0;   // BLE observations forwarded to the Core
+uint32_t jcmkSendFailCount = 0;
 
 static uint32_t jcmkHbCounter   = 0;
+// Separate, always-incrementing counter for TEXT (scan-result) messages.
+// A single channel scan can yield several networks, and jcmkSendText() used
+// to stamp every one of them with the *current* jcmkHbCounter value instead
+// of its own -- meaning every TEXT message sent between two heartbeats
+// carried an identical, stale counter. If a Core treats (sender MAC,
+// counter) as a duplicate-suppression key (a common anti-retry pattern),
+// it would process the first message with that counter (the heartbeat,
+// which is what keeps a node showing as "connected") and silently drop
+// every TEXT message sharing it as an apparent duplicate -- which looks
+// exactly like a node staying registered/alive while reporting 0 networks.
+static uint32_t jcmkTextCounter = 0;
 static uint32_t jcmkLastHbMs    = 0;
 static uint32_t jcmkLastReqMs   = 0;
 static uint32_t jcmkReqInterval = JCMK_REQ_INIT_MS;
@@ -102,8 +133,47 @@ static bool     nodeScanAdminWin = false;
 static uint32_t nodeScanAdminMs  = 0;
 
 // Pending core-found event — written in ESP-Now callback, consumed in loop
-static volatile bool  jcmkCoreFoundPending = false;
-static uint8_t        jcmkCoreMacPending[6] = {0};
+static volatile bool  jcmkCoreFoundPending    = false;
+static uint8_t        jcmkCoreMacPending[6]   = {0};
+static volatile bool  jcmkCoreIsPigletPending = false;
+static volatile bool  biscuitPlainReplyPending = false;
+static uint8_t biscuitChannels[JCMK_NUM_CHANNELS + 2];
+static volatile uint8_t biscuitChannelCount = 0;
+
+// Piglet-to-Piglet transmit-slot state (only meaningful when jcmkCoreIsPiglet)
+static bool     jcmkCoreIsPiglet  = false;
+static uint8_t  jcmkSlotIndex     = 0;
+static uint8_t  jcmkSlotCount     = 1;
+static uint32_t jcmkCycleEpochMs  = 0;
+static uint32_t jcmkCoreLastSeenMs = 0;  // for JCMK_CORE_TIMEOUT_MS detection
+
+// Ring buffer of scan-result lines awaiting this node's transmit slot.
+// Scanning (nodeDoScanTick) keeps running at full pace regardless of buffer
+// state; only sending already-found results is deferred to the slot window.
+#define JCMK_PENDING_MAX 64
+struct JcmkPendingLine { char text[96]; };
+static JcmkPendingLine jcmkPendingBuf[JCMK_PENDING_MAX];
+static uint8_t         jcmkPendingHead = 0, jcmkPendingTail = 0;
+
+static bool jcmkPendingEmpty() { return jcmkPendingHead == jcmkPendingTail; }
+
+static bool jcmkPendingPush(const String& line) {
+  uint8_t next = (jcmkPendingTail + 1) % JCMK_PENDING_MAX;
+  if (next == jcmkPendingHead) return false;  // full — drop rather than block scanning
+  size_t n = line.length();
+  if (n >= sizeof(jcmkPendingBuf[0].text)) n = sizeof(jcmkPendingBuf[0].text) - 1;
+  memcpy(jcmkPendingBuf[jcmkPendingTail].text, line.c_str(), n);
+  jcmkPendingBuf[jcmkPendingTail].text[n] = '\0';
+  jcmkPendingTail = next;
+  return true;
+}
+
+static bool jcmkPendingPop(String& out) {
+  if (jcmkPendingEmpty()) return false;
+  out = jcmkPendingBuf[jcmkPendingHead].text;
+  jcmkPendingHead = (jcmkPendingHead + 1) % JCMK_PENDING_MAX;
+  return true;
+}
 
 // ================================================================
 //  Core mode state
@@ -117,6 +187,8 @@ CoreNodeInfo coreNodes[CORE_MAX_NODES] = {};
 static uint8_t  coreAssignVer  = 0;
 static uint32_t coreLastHbMs   = 0;
 static uint32_t coreHbCounter  = 0;
+static volatile bool corePigletUpgraded = false;  // set in RX callback; see coreModeTick
+static uint8_t  corePigletSlotCount = 0;  // active Piglet-confirmed node count; recomputed in coreReassignChannels()
 
 static const uint32_t CORE_HB_MS        = 5000;
 static const uint32_t CORE_NODE_TIMEOUT = 90000;  // 90 s — generous for many-node ESP-Now collisions
@@ -125,7 +197,7 @@ static const uint32_t CORE_NODE_TIMEOUT = 90000;  // 90 s — generous for many-
 #define CORE_REQ_QUEUE  16
 #define CORE_TEXT_QUEUE 192  // sized for burst from 12 nodes × ~15 networks each
 
-struct CorReqSlot  { uint8_t mac[6]; bool isBiscuit; };
+struct CorReqSlot  { uint8_t mac[6]; bool isBiscuit; bool isPiglet; };
 struct CorTextSlot { char    line[JCMK_TEXT_MAX + 1]; };
 
 static CorReqSlot          coreReqBuf[CORE_REQ_QUEUE];
@@ -141,6 +213,81 @@ static BleObservation      coreBleBuf[CORE_BLE_QUEUE];
 static volatile uint8_t    coreBleHead = 0, coreBleTail = 0;
 
 // ================================================================
+//  Local helpers
+// ================================================================
+// True if a received jcmk_text_msg_t carries the Piglet identification marker.
+// `len` is the raw ESP-Now payload length (as delivered to the recv callback).
+static bool jcmkHasPigletMarker(const void* data, int len) {
+  if (len < (int)sizeof(jcmk_text_msg_t)) return false;
+  const jcmk_text_msg_t* tm = (const jcmk_text_msg_t*)data;
+  if (tm->len < PIGLET_MARKER_LEN) return false;
+  return memcmp(tm->text, PIGLET_MARKER, PIGLET_MARKER_LEN) == 0;
+}
+
+// True if a received CORE_REPLY indicates a Biscuit Core running in
+// unencrypted-reply mode (carries "encrypt=0" somewhere in its text field).
+static bool biscuitHasPlainReply(const void* data, int len) {
+  if (len < (int)sizeof(jcmk_text_msg_t)) return false;
+  const jcmk_text_msg_t* msg = (const jcmk_text_msg_t*)data;
+  size_t n = msg->len < JCMK_TEXT_MAX ? msg->len : JCMK_TEXT_MAX;
+  for (size_t i = 0; i + 9 <= n; i++) {
+    if (memcmp(msg->text + i, "encrypt=0", 9) == 0) return true;
+  }
+  return false;
+}
+
+// Parses a Biscuit "channels=1,2,...;dwell=N" config message into
+// biscuitChannels[]/biscuitChannelCount, restarting the scan cycle from the
+// new list. Only used for plain-reply Biscuit pairings.
+static void biscuitSetChannels(const jcmk_text_msg_t* msg) {
+  if (msg->len < 9 || msg->len > JCMK_TEXT_MAX || memcmp(msg->text, "channels=", 9)) {
+    biscuitChannelCount = 0;
+    return;
+  }
+  char text[JCMK_TEXT_MAX + 1];
+  memcpy(text, msg->text, msg->len);
+  text[msg->len] = '\0';
+  char* end = strchr(text, ';');
+  if (end) *end = '\0';
+  uint8_t channels[JCMK_NUM_CHANNELS + 2];
+  uint8_t count = 0;
+  for (char* token = text + 9; *token && count < JCMK_NUM_CHANNELS + 2;) {
+    char* next;
+    long channel = strtol(token, &next, 10);
+    if (next == token || channel < 1 || channel > 255 || (*next && *next != ',')) {
+      count = 0;
+      break;
+    }
+    if (channel == 104 || channel == 108) {
+      channels[count++] = (uint8_t)channel;
+    } else {
+      for (uint8_t i = 0; i < JCMK_NUM_CHANNELS; i++) {
+        if (JCMK_CHANNELS[i] == channel) { channels[count++] = (uint8_t)channel; break; }
+      }
+    }
+    if (!*next) break;
+    token = next + 1;
+  }
+  memcpy(biscuitChannels, channels, count);
+  biscuitChannelCount = count;
+  nodeScanChOffset = 0;
+}
+
+static String meshAuthModeToString(wifi_auth_mode_t m) {
+  switch (m) {
+    case WIFI_AUTH_OPEN:            return "OPEN";
+    case WIFI_AUTH_WEP:             return "WEP";
+    case WIFI_AUTH_WPA_PSK:         return "WPA";
+    case WIFI_AUTH_WPA2_PSK:        return "WPA2";
+    case WIFI_AUTH_WPA_WPA2_PSK:    return "WPAWPA2";
+    case WIFI_AUTH_WPA2_ENTERPRISE: return "WPA2EAP";
+    case WIFI_AUTH_WPA3_PSK:        return "WPA3";
+    case WIFI_AUTH_WPA2_WPA3_PSK:   return "WPA2WPA3";
+    default: return "UNKNOWN";
+  }
+}
+
+// ================================================================
 //  ESP-Now helpers
 // ================================================================
 static void jcmkSetChannel(uint8_t ch) {
@@ -149,6 +296,27 @@ static void jcmkSetChannel(uint8_t ch) {
   // a prior STA connection causes the driver to revert to the home router channel.
   // Direct esp_wifi_set_channel() works correctly when the STA is not connected.
   esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
+}
+
+// ESP-Now send-status callback -- the only way to learn whether esp_now_send()
+// actually made it onto the air. esp_now_send() itself only reports whether the
+// driver *accepted* the request, not whether the frame was transmitted; a
+// counter that only tracks calls made (like jcmkSentCount) can look perfectly
+// healthy locally while every frame is silently failing at the radio layer.
+static void jcmkOnSent(const esp_now_send_info_t* txInfo, esp_now_send_status_t status) {
+  if (status != ESP_NOW_SEND_SUCCESS) {
+    jcmkSendFailCount++;
+    // txInfo->des_addr tells us whether this failure was for a unicast (Core
+    // MAC) or broadcast (FF:FF:FF:FF:FF:FF) send -- a FAIL status here means
+    // the frame was accepted by the driver and put on the air, but no
+    // link-layer ACK came back (out of range, interference, or the peer
+    // wasn't actually listening on this channel at that instant).
+    if (txInfo && txInfo->des_addr) {
+      const uint8_t* d = txInfo->des_addr;
+      Serial.printf("[MESH] Send FAILED (no ACK) to %02X:%02X:%02X:%02X:%02X:%02X\n",
+        d[0], d[1], d[2], d[3], d[4], d[5]);
+    }
+  }
 }
 
 static bool jcmkAddPeer(const uint8_t* mac) {
@@ -169,7 +337,11 @@ static void jcmkSendCoreRequest() {
   memcpy(msg.magic, JCMK_MAGIC, 4);
   msg.type    = JCMK_MSG_CORE_REQUEST;
   msg.counter = 0;
-  msg.len     = 0;
+  // Marker identifies this as a genuine Piglet node to a Piglet Core; real
+  // JCMK hardware and Biscuit Cores simply ignore this payload.
+  msg.len     = PIGLET_MARKER_LEN;
+  memcpy(msg.text, PIGLET_MARKER, PIGLET_MARKER_LEN);
+  msg.text[PIGLET_MARKER_LEN] = '\0';
   esp_now_send(JCMK_BCAST, (uint8_t*)&msg, sizeof(msg));
 }
 
@@ -178,30 +350,76 @@ static void jcmkSendHeartbeat() {
   memcpy(msg.magic, JCMK_MAGIC, 4);
   msg.type    = JCMK_MSG_HEARTBEAT;
   msg.counter = ++jcmkHbCounter;
-  msg.len     = 0;
-  esp_now_send(JCMK_BCAST, (uint8_t*)&msg, sizeof(msg));
+  // Carry the marker here too so a Core can learn isPiglet even if it first
+  // (re)discovers this node via a heartbeat rather than a fresh CORE_REQUEST.
+  msg.len     = PIGLET_MARKER_LEN;
+  memcpy(msg.text, PIGLET_MARKER, PIGLET_MARKER_LEN);
+  msg.text[PIGLET_MARKER_LEN] = '\0';
+  // Unicast only for a confirmed Piglet-to-Piglet pairing, where we control
+  // peer registration on both ends and gain real link-layer retry/ACK.
+  // Broadcast for everything else (real JCMK hardware / Biscuit): field
+  // testing against real Biscuit hardware showed unicast frames getting a
+  // 100% "no ACK" failure rate even though esp_now_send() itself always
+  // accepted them -- i.e. the Biscuit's ESP-Now stack doesn't ack unicast
+  // from a sender it hasn't itself registered as a peer. Broadcast frames
+  // don't require the receiver to have the sender peered at all, which is
+  // exactly why the discovery handshake (also broadcast) works fine.
+  const uint8_t* dest = jcmkCoreIsPiglet ? jcmkCoreMac : JCMK_BCAST;
+  esp_err_t err = esp_now_send(dest, (uint8_t*)&msg, sizeof(msg));
+  if (err != ESP_OK) {
+    // esp_now_send() itself rejected the call (peer not found, channel
+    // mismatch, queue full, etc.) -- distinct from a FAIL reported later by
+    // jcmkOnSent(), which means the frame *did* go out but got no ACK.
+    uint8_t pri; wifi_second_chan_t sec; esp_wifi_get_channel(&pri, &sec);
+    Serial.printf("[MESH] HEARTBEAT send() rejected: err=%d ch=%d dest=%02X:%02X:%02X:%02X:%02X:%02X\n",
+      (int)err, pri, dest[0], dest[1], dest[2], dest[3], dest[4], dest[5]);
+  }
 }
 
 static void jcmkSendText(const String& s) {
   jcmk_text_msg_t msg = {};
   memcpy(msg.magic, JCMK_MAGIC, 4);
   msg.type    = JCMK_MSG_TEXT;
-  msg.counter = jcmkHbCounter;
+  msg.counter = ++jcmkTextCounter;
   uint16_t slen = (uint16_t)((s.length() < JCMK_TEXT_MAX) ? s.length() : JCMK_TEXT_MAX);
   msg.len = slen;
   memcpy(msg.text, s.c_str(), slen);
   msg.text[slen] = '\0';
   // Always send full struct size — Biscuit Pro drops variable-length packets < 212 bytes.
-  esp_now_send(JCMK_BCAST, (uint8_t*)&msg, sizeof(msg));
+  // Unicast only for confirmed Piglet-to-Piglet pairings (see jcmkSendHeartbeat
+  // comment above for why broadcast is required for real JCMK/Biscuit hardware).
+  const uint8_t* dest = jcmkCoreIsPiglet ? jcmkCoreMac : JCMK_BCAST;
+  esp_err_t err = esp_now_send(dest, (uint8_t*)&msg, sizeof(msg));
+  if (err != ESP_OK) {
+    uint8_t pri; wifi_second_chan_t sec; esp_wifi_get_channel(&pri, &sec);
+    Serial.printf("[MESH] TEXT send() rejected: err=%d ch=%d dest=%02X:%02X:%02X:%02X:%02X:%02X\n",
+      (int)err, pri, dest[0], dest[1], dest[2], dest[3], dest[4], dest[5]);
+  }
+}
+
+// Generic Biscuit protocol-control reply, always unicast to the Core. Used
+// for the type=15 (admin ack) and type=11 (config ack) handshake messages a
+// plain-reply Biscuit Core expects during node registration.
+static void biscuitSendControl(uint8_t type, uint32_t counter = 0, const char* text = nullptr) {
+  jcmk_text_msg_t msg = {};
+  memcpy(msg.magic, JCMK_MAGIC, 4);
+  msg.type = type;
+  msg.counter = counter;
+  if (text) {
+    msg.len = strlen(text);
+    memcpy(msg.text, text, msg.len);
+  }
+  esp_now_send(jcmkCoreMac, (uint8_t*)&msg, sizeof(msg));
 }
 
 // Forward one BLE observation to the Core as a type-6 frame (212 bytes — legacy
-// Cores drop it cleanly). Unicast to the known Core MAC; the caller only invokes
-// this once linked. Built via the host-tested jcmkBleBuild().
+// Cores drop it cleanly). Same destination rule as jcmkSendText(): unicast only
+// to a confirmed Piglet Core, broadcast otherwise. Built via the host-tested
+// jcmkBleBuild().
 static void jcmkSendBleObs(const BleObservation& o) {
   jcmk_ble_obs_msg_t msg;
-  jcmkBleBuild(msg, o, ++jcmkHbCounter);
-  const uint8_t* dst = jcmkHaveCore ? jcmkCoreMac : JCMK_BCAST;
+  jcmkBleBuild(msg, o, ++jcmkTextCounter);
+  const uint8_t* dst = jcmkCoreIsPiglet ? jcmkCoreMac : JCMK_BCAST;
   esp_now_send(dst, (uint8_t*)&msg, sizeof(msg));
   jcmkBleSentCount++;
 }
@@ -217,7 +435,11 @@ static void coreSendReply(const uint8_t* mac) {
   memcpy(msg.magic, JCMK_MAGIC, 4);
   msg.type    = JCMK_MSG_CORE_REPLY;
   msg.counter = 0;
-  msg.len     = 0;
+  // Marker tells a Piglet node that this Core is also a genuine Piglet, so it
+  // can safely switch to slot-scheduled transmit; ignored by third-party nodes.
+  msg.len     = PIGLET_MARKER_LEN;
+  memcpy(msg.text, PIGLET_MARKER, PIGLET_MARKER_LEN);
+  msg.text[PIGLET_MARKER_LEN] = '\0';
   esp_now_send(mac, (uint8_t*)&msg, sizeof(msg));
 }
 
@@ -294,6 +516,7 @@ static void jcmkOnRecv(const esp_now_recv_info_t* info,
         memcpy(coreReqBuf[coreReqTail].mac, info->src_addr, 6);
         // Biscuit Node always sends full-size packets (212 bytes); JCMK sends 5 bytes.
         coreReqBuf[coreReqTail].isBiscuit = (len >= (int)sizeof(jcmk_text_msg_t));
+        coreReqBuf[coreReqTail].isPiglet  = jcmkHasPigletMarker(data, len);
         coreReqTail = next;
       }
     } else if (type == JCMK_MSG_TEXT && len >= 11) {
@@ -322,6 +545,10 @@ static void jcmkOnRecv(const esp_now_recv_info_t* info,
           if (nxt != coreReqHead) {
             memcpy(coreReqBuf[coreReqTail].mac, info->src_addr, 6);
             coreReqBuf[coreReqTail].isBiscuit = (len >= (int)sizeof(jcmk_text_msg_t));
+            // TEXT carries scan-line data, not the marker -- a node rediscovered
+            // via TEXT (rare; HEARTBEAT/CORE_REQUEST arrive far more often) is
+            // conservatively treated as non-Piglet until its next heartbeat.
+            coreReqBuf[coreReqTail].isPiglet = false;
             coreReqTail = nxt;
           }
         }
@@ -332,6 +559,13 @@ static void jcmkOnRecv(const esp_now_recv_info_t* info,
       for (uint8_t i = 0; i < CORE_MAX_NODES; i++) {
         if (coreNodes[i].active && memcmp(coreNodes[i].mac, info->src_addr, 6) == 0) {
           coreNodes[i].lastHbMs = millis();
+          // A node first registered from a TEXT/BLE frame (no marker) is
+          // confirmed here; coreModeTick then re-sends assignments so it gets
+          // the binary admin frame with its slot and role.
+          if (!coreNodes[i].isPiglet && jcmkHasPigletMarker(data, len)) {
+            coreNodes[i].isPiglet = true;
+            corePigletUpgraded = true;
+          }
           found = true; break;
         }
       }
@@ -340,6 +574,7 @@ static void jcmkOnRecv(const esp_now_recv_info_t* info,
         if (nxt != coreReqHead) {
           memcpy(coreReqBuf[coreReqTail].mac, info->src_addr, 6);
           coreReqBuf[coreReqTail].isBiscuit = (len >= (int)sizeof(jcmk_text_msg_t));
+          coreReqBuf[coreReqTail].isPiglet  = jcmkHasPigletMarker(data, len);
           coreReqTail = nxt;
         }
       }
@@ -372,6 +607,7 @@ static void jcmkOnRecv(const esp_now_recv_info_t* info,
           // jcmk_text_msg_t, so the size-based Biscuit heuristic used elsewhere
           // would wrongly flag it — register it as a non-Biscuit JCMK node.
           coreReqBuf[coreReqTail].isBiscuit = false;
+          coreReqBuf[coreReqTail].isPiglet  = false;  // confirmed on its next heartbeat
           coreReqTail = nxt;
         }
       }
@@ -380,10 +616,48 @@ static void jcmkOnRecv(const esp_now_recv_info_t* info,
     // ---- Node role (existing) ----
     if (type == JCMK_MSG_CORE_REPLY && !jcmkHaveCore && !jcmkCoreFoundPending) {
       memcpy(jcmkCoreMacPending, info->src_addr, 6);
+      jcmkCoreIsPigletPending = jcmkHasPigletMarker(data, len);
+      biscuitPlainReplyPending = biscuitHasPlainReply(data, len);
       jcmkCoreFoundPending = true;
-    } else if (type == JCMK_MSG_ADMIN && len >= (int)offsetof(jcmk_admin_msg_t, role)) {
+    } else if (type == JCMK_MSG_HEARTBEAT && jcmkHaveCore
+               && memcmp(info->src_addr, jcmkCoreMac, 6) == 0) {
+      // Core's periodic broadcast: liveness signal for timeout detection, and
+      // (for Piglet pairings) the shared timing anchor for slot scheduling.
+      jcmkCoreLastSeenMs = millis();
+      if (jcmkCoreIsPiglet) jcmkCycleEpochMs = millis();
+    } else if (jcmkHaveCore && memcmp(info->src_addr, jcmkCoreMac, 6) == 0
+               && len >= (int)sizeof(jcmk_text_msg_t) && type == JCMK_MSG_ADMIN) {
+      // Plain-reply Biscuit admin handshake step: ack with type=15, echoing
+      // back the first text byte (or low byte of counter as a fallback).
+      const jcmk_text_msg_t* msg = (const jcmk_text_msg_t*)data;
+      jcmkCoreLastSeenMs = millis();
+      biscuitSendControl(15, msg->len ? (uint8_t)msg->text[0] : msg->counter & 0xFF);
+    } else if (jcmkHaveCore && memcmp(info->src_addr, jcmkCoreMac, 6) == 0
+               && len >= (int)sizeof(jcmk_text_msg_t) && type == 10) {
+      // Plain-reply Biscuit channel-config message (MSG_CONFIG_UPDATE) --
+      // parse the assigned channel list, then ack with type=11.
+      jcmkCoreLastSeenMs = millis();
+      const jcmk_text_msg_t* cm = (const jcmk_text_msg_t*)data;
+      if (biscuitPlainReplyPending) biscuitSetChannels(cm);
+      // Piglet extension: a Piglet-family Core that classified this node as
+      // Biscuit appends ";role=wifi|ble|both" to the config string.
+      if (cm->len <= JCMK_TEXT_MAX) {
+        char buf[JCMK_TEXT_MAX + 1];
+        memcpy(buf, cm->text, cm->len);
+        buf[cm->len] = '\0';
+        const char* r = strstr(buf, "role=");
+        uint8_t role;
+        if (r && roleFromStr(r + 5, role)) jcmkRole = role;
+      }
+      biscuitSendControl(11);
+    } else if (type == JCMK_MSG_ADMIN && len >= (int)offsetof(jcmk_admin_msg_t, role)
+               && len <= (int)sizeof(jcmk_admin_msg_t)) {
       // Base guard is the legacy (pre-role) struct size so a 6-field admin from
       // an old/3rd-party Core still assigns channels. Read role only if present.
+      // The upper bound keeps a 212-byte Biscuit-style type-5 text frame from
+      // being misread as an admin frame (see docs/PROTOCOL.md).
+      jcmkCoreLastSeenMs = millis();
+      if (jcmkCoreIsPiglet) jcmkCycleEpochMs = millis();
       const jcmk_admin_msg_t* adm = (const jcmk_admin_msg_t*)data;
       if (adm->assignment_version != jcmkAssignVer) {
         jcmkAssignVer = adm->assignment_version;
@@ -392,6 +666,13 @@ static void jcmkOnRecv(const esp_now_recv_info_t* info,
       }
       if (len >= (int)sizeof(jcmk_admin_msg_t))
         jcmkRole = adm->role;   // applied unconditionally (idempotent)
+      // Transmit-slot fields (node_index/node_count) are only meaningful when
+      // paired with a confirmed Piglet Core; refreshed every ADMIN regardless
+      // of assignment_version since Core recomputes them on every send.
+      if (jcmkCoreIsPiglet) {
+        jcmkSlotIndex = adm->node_index;
+        jcmkSlotCount = (adm->node_count > 0) ? adm->node_count : 1;
+      }
     }
   }
 }
@@ -399,10 +680,13 @@ static void jcmkOnRecv(const esp_now_recv_info_t* info,
 // ================================================================
 //  Core mode helpers (main loop only — not ISR-safe)
 // ================================================================
-static void coreFindOrAddNode(const uint8_t* mac, bool isBiscuit) {
+static void coreFindOrAddNode(const uint8_t* mac, bool isBiscuit, bool isPiglet) {
   for (uint8_t i = 0; i < CORE_MAX_NODES; i++) {
     if (coreNodes[i].active && memcmp(coreNodes[i].mac, mac, 6) == 0) {
       coreNodes[i].lastHbMs = millis();
+      // A node can go from "not yet confirmed Piglet" to confirmed once its
+      // first HEARTBEAT/CORE_REQUEST with the marker arrives; never downgrade.
+      if (isPiglet) coreNodes[i].isPiglet = true;
       return;  // already registered
     }
   }
@@ -412,6 +696,8 @@ static void coreFindOrAddNode(const uint8_t* mac, bool isBiscuit) {
       coreNodes[i].lastHbMs  = millis();
       coreNodes[i].recordsRx = 0;
       coreNodes[i].isBiscuit = isBiscuit;
+      coreNodes[i].isPiglet  = isPiglet;
+      coreNodes[i].slotIndex = 0;  // assigned by coreReassignChannels() below
       memcpy(coreNodes[i].mac, mac, 6);
       coreNodes[i].role = cfgRoleForMac(mac);
       coreNodeCount++;
@@ -421,7 +707,7 @@ static void coreFindOrAddNode(const uint8_t* mac, bool isBiscuit) {
       // MAC wasn't yet in the peer list when esp_now_send() was called.
       coreSendReply(mac);
       Serial.printf("[CORE] New %s node %d: %02X:%02X:%02X:%02X:%02X:%02X  role=%s\n",
-        isBiscuit ? "Biscuit" : "JCMK",
+        isPiglet ? "Piglet" : (isBiscuit ? "Biscuit" : "JCMK"),
         i, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
         roleToStr(coreNodes[i].role));
       // Ready-to-paste config line so the user can pin this node's role.
@@ -454,12 +740,26 @@ static void coreReassignChannels() {
   }
   coreAssignVer++;
 
+  // Assign deterministic transmit-slot indices among Piglet-confirmed nodes
+  // only -- JCMK/Biscuit nodes don't participate in slot scheduling and are
+  // completely unaffected by this (their node_index/node_count keep the
+  // legacy per-all-nodes numbering, which both already ignore anyway).
+  uint8_t pigletIdx = 0;
+  for (uint8_t n = 0; n < count; n++) {
+    if (coreNodes[slots[n]].isPiglet) coreNodes[slots[n]].slotIndex = pigletIdx++;
+  }
+  corePigletSlotCount = pigletIdx;
+
   // Send assignment to each node using its protocol:
   // - Biscuit: MSG_ROLE_ASSIGN (type=5, text[0]=ROLE_WIFI) + MSG_CONFIG_UPDATE (type=10, channel string)
   // - JCMK:    jcmk_admin_msg_t (type=5, packed binary channel indices)
+  // - Piglet:  jcmk_admin_msg_t too. A marker-confirmed Piglet node sends
+  //            212-byte frames and so also trips the isBiscuit size heuristic,
+  //            but only the binary admin carries its transmit slot and role
+  //            byte, so isPiglet wins.
   for (uint8_t n = 0; n < count; n++) {
     uint8_t slot = slots[n];
-    if (coreNodes[slot].isBiscuit) {
+    if (coreNodes[slot].isBiscuit && !coreNodes[slot].isPiglet) {
       coreSendBiscuitRoleAndConfig(coreNodes[slot].mac,
                                    coreNodes[slot].startIdx,
                                    coreNodes[slot].endIdx,
@@ -468,17 +768,23 @@ static void coreReassignChannels() {
       jcmk_admin_msg_t msg;
       memcpy(msg.magic, JCMK_MAGIC, 4);
       msg.type               = JCMK_MSG_ADMIN;
-      msg.node_count         = count;
       msg.assignment_version = coreAssignVer;
-      msg.node_index         = n;
       msg.start_channel_idx  = coreNodes[slot].startIdx;
       msg.end_channel_idx    = coreNodes[slot].endIdx;
       msg.role               = coreNodes[slot].role;
+      if (coreNodes[slot].isPiglet) {
+        msg.node_index = coreNodes[slot].slotIndex;
+        msg.node_count = corePigletSlotCount;
+      } else {
+        msg.node_index = n;      // legacy semantics for non-Piglet peers (unused by them)
+        msg.node_count = count;
+      }
       esp_now_send(coreNodes[slot].mac, (uint8_t*)&msg, sizeof(msg));
     }
     delay(10);
   }
-  Serial.printf("[CORE] Reassigned channels: %d nodes v%d\n", count, coreAssignVer);
+  Serial.printf("[CORE] Reassigned channels: %d nodes v%d (%d Piglet slot%s)\n",
+    count, coreAssignVer, corePigletSlotCount, corePigletSlotCount == 1 ? "" : "s");
 }
 
 // Re-send the current ADMIN assignment to every node.
@@ -488,7 +794,7 @@ static void coreResendAdminToAll() {
   uint8_t n = 0;
   for (uint8_t i = 0; i < CORE_MAX_NODES; i++) {
     if (!coreNodes[i].active) continue;
-    if (coreNodes[i].isBiscuit) {
+    if (coreNodes[i].isBiscuit && !coreNodes[i].isPiglet) {
       coreSendBiscuitRoleAndConfig(coreNodes[i].mac,
                                    coreNodes[i].startIdx,
                                    coreNodes[i].endIdx,
@@ -497,12 +803,17 @@ static void coreResendAdminToAll() {
       jcmk_admin_msg_t msg;
       memcpy(msg.magic, JCMK_MAGIC, 4);
       msg.type               = JCMK_MSG_ADMIN;
-      msg.node_count         = coreNodeCount;
       msg.assignment_version = coreAssignVer;
-      msg.node_index         = n;
       msg.start_channel_idx  = coreNodes[i].startIdx;
       msg.end_channel_idx    = coreNodes[i].endIdx;
       msg.role               = coreNodes[i].role;
+      if (coreNodes[i].isPiglet) {
+        msg.node_index = coreNodes[i].slotIndex;
+        msg.node_count = corePigletSlotCount;
+      } else {
+        msg.node_index = n;
+        msg.node_count = coreNodeCount;
+      }
       esp_now_send(coreNodes[i].mac, (uint8_t*)&msg, sizeof(msg));
     }
     n++;
@@ -538,9 +849,10 @@ static void coreParseAndLogText(const char* line) {
   int    rssi  = s.substring(p3 + 1).toInt();  // toInt() stops at next comma
 
   GpsFix g = captureGpsFix();
-  appendWigleRow(bssid, ssid, auth, iso8601NowUTC(), ch, rssi,
-                 g.lat, g.lon, g.altM, g.accM);
-  coreRecordsRx++;
+  if (appendWigleRow(bssid, ssid, auth, iso8601NowUTC(), ch, rssi,
+                     g.lat, g.lon, g.altM, g.accM)) {
+    coreRecordsRx++;
+  }
 }
 
 // Log a node-forwarded BLE observation to the Core's CSV. The Core stamps it
@@ -560,8 +872,8 @@ static void coreLogBleObs(const BleObservation& o) {
 // ================================================================
 static void nodeDoScanTick() {
   if (jcmkRole == NODE_ROLE_BLE) return;  // BLE-only node: no Wi-Fi scanning
-  uint8_t numCh = (jcmkEndIdx >= jcmkStartIdx)
-                ? (jcmkEndIdx - jcmkStartIdx + 1) : 0;
+  uint8_t numCh = biscuitChannelCount ? biscuitChannelCount :
+                  ((jcmkEndIdx >= jcmkStartIdx) ? (jcmkEndIdx - jcmkStartIdx + 1) : 0);
   if (numCh == 0) return;
 
   // Admin window: radio is on ch 6, heartbeat already sent, just waiting
@@ -587,8 +899,8 @@ static void nodeDoScanTick() {
     }
 
     uint8_t chIdx = jcmkStartIdx + nodeScanChOffset;
-    if (chIdx >= JCMK_NUM_CHANNELS) { nodeScanChOffset++; return; }
-    uint8_t channel = JCMK_CHANNELS[chIdx];
+    if (!biscuitChannelCount && chIdx >= JCMK_NUM_CHANNELS) { nodeScanChOffset++; return; }
+    uint8_t channel = biscuitChannelCount ? biscuitChannels[nodeScanChOffset] : JCMK_CHANNELS[chIdx];
 
     // Skip 5 GHz channels on 2.4 GHz-only hardware (S3, C6).
     // wardriverIsC5() returns true only for C5 (dual-band); all others are 2.4 GHz only.
@@ -614,24 +926,86 @@ static void nodeDoScanTick() {
 
   if (n > 0) {
     jcmkNetworksFound += (uint32_t)n;
-    // Return to ch 6 before any ESP-Now send (JCMK sendBroadcastStringPlain pattern).
-    // The scan left the radio on the scan channel; Core listens only on ch 6.
-    jcmkSetChannel(JCMK_ESPNOW_CH);
-    for (int i = 0; i < n; i++) {
-      String bssid = WiFi.BSSIDstr(i);
-      String ssid  = WiFi.SSID(i);
-      String auth  = authModeToString(WiFi.encryptionType(i));
-      int    ch    = WiFi.channel(i);
-      int    rssi  = WiFi.RSSI(i);
-      String line  = bssid + "," + ssid + "," + auth + ","
-                   + String(ch) + "," + String(rssi) + ",W";
-      jcmkSendText(line);
-      jcmkSentCount++;
+
+    if (!jcmkCoreIsPiglet) {
+      // Legacy immediate-send path: non-Piglet Core (real JCMK hardware or
+      // Biscuit Pro), or Core type not yet confirmed. Unchanged from before.
+      jcmkSetChannel(JCMK_ESPNOW_CH);
+      for (int i = 0; i < n; i++) {
+        String bssid = WiFi.BSSIDstr(i);
+        String ssid  = WiFi.SSID(i);
+        String auth  = meshAuthModeToString(WiFi.encryptionType(i));
+        if (biscuitPlainReplyPending) {
+          if (auth == "OPEN") auth = "[OPEN]";
+          else if (auth == "WEP") auth = "[WEP]";
+          else if (auth == "WPA") auth = "[WPA_PSK]";
+          else if (auth == "WPA2") auth = "[WPA2_PSK]";
+          else if (auth == "WPA3") auth = "[WPA3_PSK]";
+          else if (auth == "WPAWPA2") auth = "[WPA_WPA2_PSK]";
+          else if (auth == "WPA2EAP") auth = "[WPA2_ENTERPRISE]";
+          else if (auth == "WPA2WPA3") auth = "[WPA2_WPA3_PSK]";
+          else auth = "[UNDEFINED]";
+        }
+        int    ch    = WiFi.channel(i);
+        int    rssi  = WiFi.RSSI(i);
+        String line  = bssid + "," + ssid + "," + auth + ","
+                     + String(ch) + "," + String(rssi) + ",W";
+        // Log the exact payload content -- we've verified scanning finds
+        // networks and sends are attempted/delivered at the radio level, but
+        // never actually inspected what's inside the message being sent.
+        Serial.printf("[MESH] TX: %s\n", line.c_str());
+        jcmkSendText(line);
+        jcmkSentCount++;
+      }
+    } else {
+      // Piglet-to-Piglet: buffer results instead of sending immediately.
+      // Scanning keeps running at full pace, untouched by other nodes'
+      // schedules -- jcmkPigletSlotTick() flushes this buffer only during
+      // this node's own deterministic transmit slot.
+      for (int i = 0; i < n; i++) {
+        String bssid = WiFi.BSSIDstr(i);
+        String ssid  = WiFi.SSID(i);
+        String auth  = meshAuthModeToString(WiFi.encryptionType(i));
+        int    ch    = WiFi.channel(i);
+        int    rssi  = WiFi.RSSI(i);
+        String line  = bssid + "," + ssid + "," + auth + ","
+                     + String(ch) + "," + String(rssi) + ",W";
+        jcmkPendingPush(line);
+      }
     }
   }
   WiFi.scanDelete();
   nodeScanActive = false;
   nodeScanChOffset++;
+}
+
+// ================================================================
+//  Piglet-to-Piglet deterministic transmit-slot flush (see MeshNode plan).
+//  Only ever active when jcmkCoreIsPiglet is true; otherwise a no-op, so
+//  non-Piglet pairings are completely unaffected. Never interrupts an
+//  in-flight scan (only runs in the natural gap between channel scans),
+//  so a node's own scanning loop is never slowed down by this.
+// ================================================================
+static void jcmkPigletSlotTick() {
+  if (!jcmkCoreIsPiglet) return;
+  if (nodeScanActive) return;      // never interrupt a live async scan
+  if (jcmkPendingEmpty()) return;
+
+  uint32_t slotCount = (jcmkSlotCount > 0) ? jcmkSlotCount : 1;
+  uint32_t cycleMs   = JCMK_SLOT_MS * slotCount;
+  uint32_t cyclePos  = (millis() - jcmkCycleEpochMs) % cycleMs;
+  uint32_t slotStart = (uint32_t)jcmkSlotIndex * JCMK_SLOT_MS;
+
+  if (cyclePos < slotStart || cyclePos >= slotStart + JCMK_SLOT_MS) return;  // not my turn yet
+
+  jcmkSetChannel(JCMK_ESPNOW_CH);
+  String line;
+  uint8_t sent = 0;
+  while (sent < 16 && jcmkPendingPop(line)) {
+    jcmkSendText(line);
+    jcmkSentCount++;
+    sent++;
+  }
 }
 
 // ================================================================
@@ -642,10 +1016,20 @@ void enterNodeMode() {
   meshNodeActive        = false;
   jcmkHaveCore          = false;
   jcmkCoreFoundPending  = false;
+  jcmkCoreIsPigletPending = false;
+  jcmkCoreIsPiglet      = false;
+  jcmkSlotIndex         = 0;
+  jcmkSlotCount         = 1;
+  jcmkCycleEpochMs      = 0;
+  jcmkCoreLastSeenMs    = 0;
+  jcmkPendingHead       = 0;
+  jcmkPendingTail       = 0;
   jcmkNetworksFound     = 0;
   jcmkSentCount         = 0;
   jcmkBleSentCount      = 0;
+  jcmkSendFailCount     = 0;
   jcmkHbCounter         = 0;
+  jcmkTextCounter       = 0;
   jcmkLastHbMs          = 0;
   jcmkLastReqMs         = 0;
   jcmkReqInterval       = JCMK_REQ_INIT_MS;
@@ -656,6 +1040,7 @@ void enterNodeMode() {
   nodeScanActive        = false;
   nodeScanChOffset      = 0;
   nodeScanAdminWin      = false;
+  biscuitChannelCount   = 0;
 
   // Mesh mode owns the WiFi stack — prevent stopAPIfAllowed() from firing
   // WiFi.disconnect(true,true) after esp_now_init() would kill the ESP-Now driver.
@@ -682,6 +1067,7 @@ void enterNodeMode() {
     return;
   }
   esp_now_register_recv_cb(jcmkOnRecv);
+  esp_now_register_send_cb(jcmkOnSent);
 
   // Lock radio to JCMK ESP-Now home channel AFTER init (matches JCMK pattern)
   delay(50);
@@ -767,6 +1153,7 @@ void enterCoreMode() {
     return;
   }
   esp_now_register_recv_cb(jcmkOnRecv);
+  esp_now_register_send_cb(jcmkOnSent);
   delay(50);
   jcmkSetChannel(JCMK_ESPNOW_CH);
   // Verify the channel actually stuck
@@ -807,7 +1194,11 @@ void coreModeTick() {
   while (coreReqHead != coreReqTail) {
     uint8_t i = coreReqHead;
     coreReqHead = (coreReqHead + 1) % CORE_REQ_QUEUE;
-    coreFindOrAddNode(coreReqBuf[i].mac, coreReqBuf[i].isBiscuit);
+    coreFindOrAddNode(coreReqBuf[i].mac, coreReqBuf[i].isBiscuit, coreReqBuf[i].isPiglet);
+    coreReassignChannels();
+  }
+  if (corePigletUpgraded) {
+    corePigletUpgraded = false;
     coreReassignChannels();
   }
 
@@ -863,12 +1254,43 @@ void nodeModeTick() {
   if (jcmkCoreFoundPending) {
     jcmkCoreFoundPending = false;
     memcpy(jcmkCoreMac, jcmkCoreMacPending, 6);
-    jcmkHaveCore    = true;
-    jcmkReqInterval = JCMK_REQ_INIT_MS;
+    jcmkHaveCore       = true;
+    jcmkCoreIsPiglet   = jcmkCoreIsPigletPending;
+    jcmkCoreLastSeenMs = now;
+    jcmkCycleEpochMs   = now;
+    jcmkReqInterval    = JCMK_REQ_INIT_MS;
     jcmkAddPeer(jcmkCoreMac);
-    Serial.printf("[MESH] Core: %02X:%02X:%02X:%02X:%02X:%02X\n",
+    if (biscuitPlainReplyPending) {
+      // Identify ourselves to the Biscuit Core ("Piglet:<version>") and give
+      // it a short ch-6 admin window to send its role/channel-config handshake.
+      jcmkSetChannel(JCMK_ESPNOW_CH);
+      biscuitSendControl(7, 0, "Piglet:" FIRMWARE_VERSION);
+      nodeScanAdminWin = true;
+      nodeScanAdminMs = now;
+    }
+    Serial.printf("[MESH] Core: %02X:%02X:%02X:%02X:%02X:%02X%s\n",
       jcmkCoreMac[0], jcmkCoreMac[1], jcmkCoreMac[2],
-      jcmkCoreMac[3], jcmkCoreMac[4], jcmkCoreMac[5]);
+      jcmkCoreMac[3], jcmkCoreMac[4], jcmkCoreMac[5],
+      jcmkCoreIsPiglet ? " (Piglet — slot scheduling active)" : "");
+  }
+
+  // Core-timeout detection: if the Core goes silent, stop scanning/sending
+  // into the void and return to actively searching for a (possibly new) Core.
+  if (jcmkHaveCore && (now - jcmkCoreLastSeenMs >= JCMK_CORE_TIMEOUT_MS)) {
+    Serial.println("[MESH] Core timed out — returning to search");
+    if (esp_now_is_peer_exist(jcmkCoreMac)) esp_now_del_peer(jcmkCoreMac);
+    jcmkHaveCore     = false;
+    jcmkCoreIsPiglet = false;
+    jcmkAssignVer    = 0;
+    jcmkStartIdx     = 0;
+    jcmkEndIdx       = JCMK_NUM_CHANNELS - 1;
+    jcmkSlotIndex    = 0;
+    jcmkSlotCount    = 1;
+    jcmkPendingHead  = jcmkPendingTail = 0;  // drop any buffered-but-unsent results
+    nodeScanActive   = false;
+    nodeScanAdminWin = false;
+    biscuitChannelCount = 0;
+    jcmkReqInterval  = JCMK_REQ_INIT_MS;
   }
 
   // CORE_REQUEST with backoff (only while radio is free)
@@ -921,10 +1343,20 @@ void nodeModeTick() {
 
   // Per-channel async scan — runs continuously while connected to Core, but not
   // during a BLE window (active Wi-Fi scan would starve BLE of coex airtime).
-  if (jcmkHaveCore && !bleWindowActive) nodeDoScanTick();
+  // jcmkPigletSlotTick() only ever acts for confirmed-Piglet pairings, and
+  // only in the gap between scans, so it never affects scan timing itself.
+  if (jcmkHaveCore) {
+    jcmkPigletSlotTick();
+    if (!bleWindowActive) nodeDoScanTick();
+  }
 #else
-  // Per-channel async scan — runs continuously while connected to Core
-  if (jcmkHaveCore) nodeDoScanTick();
+  // Per-channel async scan — runs continuously while connected to Core.
+  // jcmkPigletSlotTick() only ever acts for confirmed-Piglet pairings, and
+  // only in the gap between scans, so it never affects scan timing itself.
+  if (jcmkHaveCore) {
+    jcmkPigletSlotTick();
+    nodeDoScanTick();
+  }
 #endif
 }
 
@@ -1046,24 +1478,29 @@ void drawPageMeshNode() {
     display.print("ENOW:");
     display.print(JCMK_ESPNOW_CH);
 
-    // Row 4 (y=44): networks found (+ BLE forwarded when enabled)
+    // Row 4 (y=44): networks found + BLE forwarded (when enabled) or Core hint
     display.setCursor(0, 44);
     display.print("Found:");
     display.print(jcmkNetworksFound);
+    display.setCursor(70, 44);
 #if PIGLET_HAS_BLE
     if (cfg.bleEnabled) {
-      display.setCursor(72, 44);
       display.print("B:");
       display.print(jcmkBleSentCount);
-    }
+    } else
 #endif
+    display.print("Hold=Core");
 
-    // Row 5 (y=53): records sent + hint
+    // Row 5 (y=53): records sent + radio-level send failures.
+    // "Sent" only means esp_now_send() was called; "Fail" reflects the
+    // actual delivery-status callback, so a healthy Sent count with a
+    // climbing Fail count means the radio itself is dropping the frames.
     display.setCursor(0, 53);
     display.print("Sent:");
     display.print(jcmkSentCount);
-    display.setCursor(66, 53);
-    display.print("Hold=Core");
+    display.setCursor(70, 53);
+    display.print("Fail:");
+    display.print(jcmkSendFailCount);
   }
 
   display.display();
