@@ -39,15 +39,17 @@ drive.
 
 ## Verified build matrix
 
-Every target below was clean-built against **esp32 core 3.3.10**
-(2026-08-04). Percentages are program-storage use.
+Every target below was built against **esp32 core 3.3.10**. The passing
+(✅) figures were re-measured on 2026-10-11 at firmware v2.635; the overflowing
+default-partition figures (❌) are from 2026-08-04 and will only have grown.
+Percentages are program-storage use.
 
 | Firmware | Board target | Default partition | With Huge APP |
 |---|---|---|---|
 | Piglet | `XIAO_ESP32S3` | ✅ 44% | — |
 | Piglet | `XIAO_ESP32C5` | ✅ 54% | — |
-| Piglet | `XIAO_ESP32C6` | ❌ **133%** | ✅ 55% |
-| Piglet | `XIAO_ESP32C3` | ❌ **121%** | ✅ 50% |
+| Piglet | `XIAO_ESP32C6` | ❌ **133%** | ✅ 56% |
+| Piglet | `XIAO_ESP32C3` | ❌ **121%** | ✅ 51% |
 | T-Dongle C5 | `XIAO_ESP32C5` | ✅ 52% | — |
 | T-Dongle C5 | `ESP32C5 Dev Module` | ❌ **135%** | ✅ 56% |
 | PigletNode | `XIAO_ESP32C5` | ✅ 41% | — |

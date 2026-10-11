@@ -23,7 +23,8 @@ This is the most limited of the four firmwares. It is **Wi-Fi wardriving only**:
 | BLE wardriving | ❌ not ported |
 | Mesh Core / Node | ❌ not ported |
 | WDGoWars upload | ❌ |
-| Blacklist / log-once dedup | ❌ |
+| Network whitelist / MAC blacklist / log-once dedup | ❌ |
+| Home-network auto-return, SD clock negotiation (v2.62+) | ❌ |
 
 If you want BLE or a cluster, use a [XIAO](../piglet-xiao/) or a
 [T-Dongle C5](../tdongle-c5/).

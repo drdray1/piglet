@@ -22,6 +22,8 @@ Ready-made examples: [`piglet-xiao/`](piglet-xiao/) · [`tdongle-c5/`](tdongle-c
 | `wardriverSsid` | `Piglet-WARDRIVE` | ✅ | ✅ | ✅ | Fallback AP name (`http://192.168.4.1`). |
 | `wardriverPsk` | `wardrive1234` | ✅ | ✅ | ✅ | Fallback AP password. |
 | `autoStartAfterUpload` | `false` | ✅ | ✅ | ❌ | Drop the home link right after uploads and start scanning, instead of waiting for it to time out. Skipped in mesh mode. |
+| `uploadOnNetworkSeen` | `true` | ✅ | ✅ | ❌ | If `homeSsid` shows up in a scan while wardriving, stop, connect and upload pending CSVs; scanning resumes when the link drops. Retries at most every 30 s. Forced off when `autoStartAfterUpload=true`. |
+| `sdMaxSpiHz` | `20000000` | ✅ | ✅ | ❌ | Ceiling for the SD card SPI clock. Boot picks the fastest speed up to this that mounts. Lower it (400000–40000000) if you see SD write errors on long jumper wires. Reboot to apply. |
 
 ## Scanning and logging
 
@@ -64,19 +66,26 @@ PigletNode always scans BLE and has no switch.
 | `dedupEnabled` | `true` | ✅ | ✅ | ❌ | Log each BSSID/BLE MAC once per boot. `false` logs every sighting. |
 | `bleMaxResults` | `200` | ✅ | ✅ | ❌ | Dedup ring capacity, 100–2000. Also caps the BLE hand-off queue. |
 | `blacklistMac` | — | ✅ | ✅ | ❌ | Never log this MAC. Repeatable, up to 16. Colons or bare 12-hex. |
-| `blacklistSsid` | — | ✅ | ✅ | ❌ | Never log this SSID (also matches BLE names). Repeatable, up to 16. |
+| `ssidWhitelist1` … `ssidWhitelist10` | *(empty)* | ✅ | ✅ | ❌ | Never log this SSID (also matches BLE names). Exact and **case-sensitive**. Editable in the web UI. |
 
-Blacklisting runs **before** dedup, so a blacklisted device never occupies a
-ring slot. Both are enforced at CSV write time, so on a Core they filter
-mesh-forwarded observations too. Matching is exact and case-insensitive — no
-wildcards, so `MyHomeNet` does not filter `MyHomeNet2`.
+Both filters run **before** dedup, so an excluded device never occupies a
+ring slot, and both are enforced at CSV write time, so on a Core they filter
+mesh-forwarded observations too. Matching is exact — no wildcards, so
+`MyHomeNet` does not filter `MyHomeNet2`, and the whitelist is case-sensitive,
+so it does not filter `myhomenet` either. Whitelisted networks still count
+toward the Found totals.
 
 ```
+ssidWhitelist1=MyHomeNet
 blacklistMac=AA:BB:CC:DD:EE:FF    # My phone
-blacklistSsid=MyHomeNet           # Home network
 ```
 
-An inline `# label` is preserved when the firmware re-saves the file.
+An inline `# label` on a `blacklistMac` line is preserved when the firmware
+re-saves the file. `ssidWhitelist` lines take the SSID only.
+
+> **`blacklistSsid` was removed** when the fork picked up upstream's Network
+> Whitelist (v2.63). Old `blacklistSsid=` lines are ignored — move each one to
+> an `ssidWhitelistN=` slot and check the capitalisation.
 
 ## Gotchas
 
