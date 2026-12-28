@@ -1,6 +1,8 @@
 #include "Config.h"
 #include "Globals.h"
 #include <SD.h>
+#include <ArduinoJson.h>
+#include "JsonPsramAllocator.h"
 
 #if __has_include(<esp_chip_info.h>)
   #include <esp_chip_info.h>
@@ -143,6 +145,7 @@ void cfgAssignKV(const String& k, const String& v) {
     if (n >= -1) cfg.maxBootUploads = n;  // -1=all, 0=disabled, 1+=limited
   }
   else if (k == "wdgwarsApiKey")    cfg.wdgwarsApiKey = v;
+  else if (k == "wardriftApiKey")   cfg.wardriftApiKey = v;
   else if (k == "deviceName")       cfg.deviceName = v;
   else if (k == "meshModeOnBoot") {
     String vv = v; vv.toLowerCase();
@@ -195,6 +198,18 @@ void cfgAssignKV(const String& k, const String& v) {
     // strings -- so a slot can be cleared by saving it blank from the Web UI.
     int idx = k.substring(13).toInt();  // strlen("ssidWhitelist") == 13
     if (idx >= 1 && idx <= 10) cfg.ssidWhitelist[idx - 1] = v;
+  }
+  else if (k == "wardriveGoBridge") {
+    String vv = v; vv.toLowerCase();
+    cfg.wardriveGoBridge = (vv == "true" || vv == "1");
+  }
+  else if (k == "autoUpdateHeadlessNodes") {
+    String vv = v; vv.toLowerCase();
+    cfg.autoUpdateHeadlessNodes = (vv == "true" || vv == "1");
+  }
+  else if (k == "gzipUploads") {
+    String vv = v; vv.toLowerCase();
+    cfg.gzipUploads = (vv == "true" || vv == "1");
   }
 }
 
@@ -274,7 +289,40 @@ bool loadConfigFromSD() {
     return true;
   }
 
-  Serial.println("[CFG] No /wardriver.cfg. Using defaults.");
+  // Backward compat: if old JSON exists, load it once, then save as CFG
+  if (SD.exists("/wardriver.json")) {
+    Serial.println("[CFG] Found legacy /wardriver.json, importing once -> /wardriver.cfg");
+
+    File f = SD.open("/wardriver.json", FILE_READ);
+    if (!f) {
+      Serial.println("[CFG] Failed to open /wardriver.json for read");
+      return false;
+    }
+
+    JsonDocument doc(psramJsonAllocator());
+    DeserializationError err = deserializeJson(doc, f);
+    f.close();
+    if (err) {
+      Serial.print("[CFG] JSON parse error: ");
+      Serial.println(err.c_str());
+      return false;
+    }
+
+    cfg.wigleBasicToken = doc["wigleBasicToken"] | "";
+    cfg.homeSsid        = doc["homeSsid"]        | "";
+    cfg.homePsk         = doc["homePsk"]         | "";
+    cfg.wardriverSsid   = doc["wardriverSsid"]   | cfg.wardriverSsid;
+    cfg.wardriverPsk    = doc["wardriverPsk"]    | cfg.wardriverPsk;
+    cfg.gpsBaud         = doc["gpsBaud"]         | cfg.gpsBaud;
+    cfg.scanMode        = doc["scanMode"]        | cfg.scanMode;
+
+    // Save as new format
+    bool ok = saveConfigToSD();
+    Serial.println(ok ? "[CFG] Legacy JSON imported + saved to CFG" : "[CFG] Legacy JSON imported but CFG save failed");
+    return ok;
+  }
+
+  Serial.println("[CFG] No /wardriver.cfg (or legacy json). Using defaults.");
   validateConfig();
   return false;
 }
@@ -348,6 +396,11 @@ bool saveConfigToSD() {
   f.println("");
   f.println("# WDGoWars API key from https://wdgwars.pl/profile (leave empty to disable)");
   f.print("wdgwarsApiKey="); f.println(cfg.wdgwarsApiKey);
+
+  f.println("");
+  f.println("# Wardrift API key (wdk_...) from wardrift.net, sent as X-API-Key.");
+  f.println("# Leave empty to disable Wardrift uploads.");
+  f.print("wardriftApiKey="); f.println(cfg.wardriftApiKey);
 
   f.println("# Device name — identifies this Piglet in WiGLE headers and filenames.");
   f.println("# Alphanumeric + _ - only.  E.g.: rover1  backpack  car");
@@ -435,6 +488,23 @@ bool saveConfigToSD() {
     if (cfg.blacklistMacs[i].label[0]) { f.print("   # "); f.print(cfg.blacklistMacs[i].label); }
     f.println("");
   }
+
+  f.println("");
+  f.println("# Wardrive Go / WarBLE Go BLE bridge -- active only on the Mesh Node/Core page.");
+  f.print("wardriveGoBridge="); f.println(cfg.wardriveGoBridge ? "true" : "false");
+
+  f.println("");
+  f.println("# Auto-push firmware to out-of-date headless PigletNode nodes (no on-screen");
+  f.println("# confirm -- they have no display). XIAO nodes always use the on-device");
+  f.println("# confirm prompt instead, regardless of this setting.");
+  f.println("# CAUTION: use an SD card rated at least 16GB for sustained-write reliability.");
+  f.print("autoUpdateHeadlessNodes="); f.println(cfg.autoUpdateHeadlessNodes ? "true" : "false");
+
+  f.println("");
+  f.println("# Gzip-compress CSVs before upload (WiGLE: one merged archive per batch;");
+  f.println("# WDGoWars/Wardrift: each file individually). Default true -- set false to");
+  f.println("# fall back to plain uncompressed uploads if a service ever rejects gzip.");
+  f.print("gzipUploads="); f.println(cfg.gzipUploads ? "true" : "false");
 
   f.flush();
   f.close();

@@ -18,6 +18,8 @@ Ready-made examples: [`piglet-xiao/`](piglet-xiao/) · [`tdongle-c5/`](tdongle-c
 | `homePsk` | *(empty)* | ✅ | ✅ | ✅ | Password for the above. |
 | `wigleBasicToken` | *(empty)* | ✅ | ✅ | ✅ | Full `Basic ...` token from <https://wigle.net/account>. |
 | `wdgwarsApiKey` | *(empty)* | ✅ | ✅ | ❌ | WatchdogsGoWars API key. |
+| `wardriftApiKey` | *(empty)* | ✅ | ✅ | ❌ | Wardrift API key (`wdk_...`). Uploaded after WDGoWars and before WiGLE. |
+| `gzipUploads` | `true` | ✅ | ✅ | ❌ | Gzip CSVs before WiGLE/WDGoWars upload. Wardrift is always uncompressed. |
 | `maxBootUploads` | `-1` | ✅ | ✅ | ❌ | `-1` all, `0` never, `1-100` cap per boot. |
 | `wardriverSsid` | `Piglet-WARDRIVE` | ✅ | ✅ | ✅ | Fallback AP name (`http://192.168.4.1`). |
 | `wardriverPsk` | `wardrive1234` | ✅ | ✅ | ✅ | Fallback AP password. |
@@ -42,7 +44,9 @@ Ready-made examples: [`piglet-xiao/`](piglet-xiao/) · [`tdongle-c5/`](tdongle-c
 
 | Key | Default | X | T | W | Meaning |
 |---|---|:-:|:-:|:-:|---|
-| `meshModeOnBoot` | `none` | ✅ | ✅ | ❌ | `none`, `core`, or `node`. `core`/`node` skip the AP window entirely. |
+| `meshModeOnBoot` | `none` | ✅ | ✅ | ❌ | `none`, `core`, or `node`. `core`/`node` skip the AP window entirely. A Core with a successful home STA connect now shows a 20 s window before going headless. |
+| `wardriveGoBridge` | `false` | ✅ | ✅ | ❌ | Advertise the Wardrive Go / WarBLE Go BLE bridge on the Mesh Node/Core page. Shares NimBLE with BLE wardriving. |
+| `autoUpdateHeadlessNodes` | `false` | ✅ | ✅ | ❌ | Core auto-pushes staged firmware to out-of-date PigletNode devices. |
 | `nodeDefaultRole` | `both` | ✅ | ✅ | ❌ | **Core only.** Role for any node not listed: `wifi`, `ble`, `both`. |
 | `node.<12hex>` | — | ✅ | ✅ | ❌ | **Core only.** Per-node role by full MAC, no colons: `node.A1B2C3D4E5F6=ble`. Up to 8 entries. |
 

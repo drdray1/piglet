@@ -39,28 +39,24 @@ drive.
 
 ## Verified build matrix
 
-Every target below was built against **esp32 core 3.3.10**. The passing
-(✅) figures were re-measured on 2026-10-11 at firmware v2.635; the overflowing
-default-partition figures (❌) are from 2026-08-04 and will only have grown.
-Percentages are program-storage use.
+Every target below was built against **esp32 core 3.3.10** on 2026-12-28 at
+firmware v3.12 (fork merge). Percentages are program-storage use. C5/S3
+figures use the OTA-capable 3 MB app slot (`default_8MB` / XIAO S3 default);
+C6/C3/Waveshare figures use **Huge APP**.
 
-| Firmware | Board target | Default partition | With Huge APP |
-|---|---|---|---|
-| Piglet | `XIAO_ESP32S3` | ✅ 44% | — |
-| Piglet | `XIAO_ESP32C5` | ✅ 54% | — |
-| Piglet | `XIAO_ESP32C6` | ❌ **133%** | ✅ 56% |
-| Piglet | `XIAO_ESP32C3` | ❌ **121%** | ✅ 51% |
-| T-Dongle C5 | `XIAO_ESP32C5` | ✅ 52% | — |
-| T-Dongle C5 | `ESP32C5 Dev Module` | ❌ **135%** | ✅ 56% |
-| PigletNode | `XIAO_ESP32C5` | ✅ 41% | — |
-| PigletNode | `ESP32C5 Dev Module` | ❌ **106%** | ✅ 44% |
-| Waveshare C6 | `ESP32C6 Dev Module` | ❌ **100%** | ✅ 42% |
+| Firmware | Board target | Partition used | Flash | RAM |
+|---|---|---|---|---|
+| Piglet | `XIAO_ESP32S3` | default 3 MB APP | ✅ 49% | 39% |
+| Piglet | `XIAO_ESP32C5` | `default_8MB` | ✅ 60% | 40% |
+| Piglet | `XIAO_ESP32C6` | Huge APP | ✅ 61% | 37% |
+| Piglet | `XIAO_ESP32C3` | Huge APP | ✅ 57% | 36% |
+| T-Dongle C5 | `XIAO_ESP32C5` | `default_8MB` | ✅ 57% | 40% |
+| PigletNode | `XIAO_ESP32C5` | `default_8MB` | ✅ 41% | 17% |
+| Waveshare C6 | `ESP32C6 Dev Module` | Huge APP | ✅ 42% | 54% |
 
-**Read that as: more than half of these need Tools → Partition Scheme →
-Huge APP.** The firmware has grown past the 1.25 MB app partition that most
-default schemes give you. The `XIAO_*` profiles are the exception — they map to
-larger layouts (3 MB app), which is why the T-Dongle guide tells you to pick
-`XIAO_ESP32C5` even though the dongle is not a XIAO.
+**C6, C3, and Waveshare still overflow the 1.25 MB default app partition.**
+Use Huge APP to build, or an 8 MB dual-slot scheme if the board's flash size
+allows OTA. Prefer `default_8MB` on C5/S3 if you want self-update.
 
 An overflow looks like:
 

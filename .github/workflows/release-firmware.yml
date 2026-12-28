@@ -1,0 +1,206 @@
+name: Build and Release Firmware
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing git tag to build and (re)publish a release for (e.g. v2.8)'
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  ESP32_CORE_VERSION: "3.3.10"
+  # Board config matches the one used for the official releases (see each
+  # sketch's build/esp32.esp32.XIAO_ESP32C5/build.options.json).
+  # PSRAM must be enabled -- the firmware itself requires it for TLS/HTTPS
+  # uploads (WiGLE/WDGoWars/Wardrift) per the README's "CRITICAL" note; a
+  # prior version of this FQBN had it disabled, which also starved NimBLE
+  # of heap badly enough to break the Wardrive Go BLE bridge on release/
+  # web-flashed boards.
+  # PartitionScheme=default_8MB (3MB APP / 1.5MB SPIFFS, two OTA app slots)
+  # replaces the old single-app huge_app scheme as of v3.0 -- required for
+  # Update.h-based OTA (both self-update and Core-pushed mesh node updates).
+  # Boards still on huge_app need one more full reflash to gain OTA capability.
+  FQBN: "esp32:esp32:XIAO_ESP32C5:CDCOnBoot=cdc,CPUFreq=80,FlashFreq=80,FlashMode=qio,FlashSize=8M,PartitionScheme=default_8MB,DebugLevel=none,PSRAM=enabled,EraseFlash=none,JTAGAdapter=default,ZigbeeMode=default"
+
+jobs:
+  build:
+    name: Build ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Piglet
+            sketch_dir: "Arduino Files/Piglet"
+            display_lib: ssd1306
+            needs_ble: true
+          - name: TDongleC5_Piglet
+            sketch_dir: "TDongleC5_Piglet"
+            display_lib: st7735
+            needs_ble: true
+          - name: PigletNode
+            sketch_dir: "PigletNode"
+            display_lib: none
+            needs_ble: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref_name }}
+
+      - name: Install arduino-cli
+        uses: arduino/setup-arduino-cli@v2
+
+      - name: Install ESP32 core
+        run: |
+          arduino-cli config init --overwrite
+          arduino-cli config set board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_dev_index.json
+          arduino-cli core update-index
+          arduino-cli core install "esp32:esp32@${{ env.ESP32_CORE_VERSION }}"
+
+      - name: Install shared libraries
+        run: |
+          arduino-cli lib install "TinyGPSPlus@1.0.3"
+          arduino-cli lib install "Adafruit GFX Library@1.12.6"
+          arduino-cli lib install "Adafruit BusIO@1.17.4"
+          arduino-cli lib install "ArduinoJson@7.4.3"
+
+      - name: Install NimBLE-Arduino (Wardrive Go bridge)
+        if: matrix.needs_ble
+        run: arduino-cli lib install "NimBLE-Arduino@2.5.1"
+
+      - name: Install Adafruit SSD1306 (OLED)
+        if: matrix.display_lib == 'ssd1306'
+        run: arduino-cli lib install "Adafruit SSD1306@2.5.17"
+
+      - name: Install Adafruit ST7735/ST7789 (TFT)
+        if: matrix.display_lib == 'st7735'
+        run: arduino-cli lib install "Adafruit ST7735 and ST7789 Library@1.11.0"
+
+      - name: Compile ${{ matrix.name }}
+        run: |
+          set -eu
+          # Build into a clean, isolated directory rather than the sketch's
+          # own build/ subfolder -- some sketch directories in this repo
+          # already have older committed build artifacts sitting there
+          # (including oddly-named *_flashed.bin files), and --export-binaries
+          # would otherwise leave those mixed in alongside the fresh ones.
+          OUT_DIR="$RUNNER_TEMP/build-out/${{ matrix.name }}"
+          rm -rf "$OUT_DIR"
+          mkdir -p "$OUT_DIR"
+          arduino-cli compile \
+            --fqbn "${{ env.FQBN }}" \
+            --output-dir "$OUT_DIR" \
+            "${{ matrix.sketch_dir }}"
+          echo "OUT_DIR=$OUT_DIR" >> "$GITHUB_ENV"
+
+      - name: Collect binaries
+        run: |
+          set -eu
+          OUT="dist/${{ matrix.name }}"
+          mkdir -p "$OUT"
+          cp "$OUT_DIR"/*.bin "$OUT"/
+          # Plain app image, republished under a stable, predictable name --
+          # this is what each board's self-update / Core-pushed mesh OTA
+          # downloader fetches from the release (see FirmwareUpdate.cpp /
+          # MeshNode.cpp's coreOtaPreload()). Must stay in sync with the
+          # FW_OWN_ASSET / coreOtaImages[] filenames in firmware.
+          cp "$OUT_DIR/${{ matrix.name }}.ino.bin" "$OUT/${{ matrix.name }}.ota.bin"
+          ( cd dist && zip -j "${{ matrix.name }}.zip" "${{ matrix.name }}"/*.bin )
+          ls -la "$OUT" dist/*.zip
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: |
+            dist/${{ matrix.name }}/*.bin
+            dist/${{ matrix.name }}.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref_name }}
+          fetch-depth: 0
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Flatten release assets
+        run: |
+          mkdir -p release_assets
+          find artifacts -type f \( -name "*.bin" -o -name "*.zip" \) -exec cp {} release_assets/ \;
+          ls -la release_assets
+
+      - name: Build versions.json
+        run: |
+          set -eu
+          # Per-board firmware version actually embedded in this release's binaries
+          # (boards can lag behind each other -- e.g. PigletNode isn't always bumped
+          # alongside the others), keyed by the web-flasher's board value. Consumed
+          # by web-flasher/index.html and batch.html to show the exact version
+          # they're about to flash, instead of just the overall release tag.
+          XIAO_VER="$(grep -oE '#define FIRMWARE_VERSION "[^"]+"' "Arduino Files/Piglet/Globals.h" | sed -E 's/.*"(.*)"/\1/')"
+          TDONGLE_VER="$(grep -oE '#define FIRMWARE_VERSION "[^"]+"' "TDongleC5_Piglet/TDongleC5_Piglet.ino" | sed -E 's/.*"(.*)"/\1/')"
+          NODE_VER="$(grep -oE '#define FIRMWARE_VERSION "[^"]+"' "PigletNode/PigletNode.ino" | sed -E 's/.*"(.*)"/\1/')"
+          cat > release_assets/versions.json <<EOF
+          {
+            "xiao_c5": "${XIAO_VER}",
+            "tdongle_c5": "${TDONGLE_VER}",
+            "pigletnode_c5": "${NODE_VER}"
+          }
+          EOF
+          cat release_assets/versions.json
+
+      - name: Build release notes
+        run: |
+          set -eu
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VERSION="${TAG#v}"
+          ESCAPED=$(printf '%s' "$VERSION" | sed 's/[.[\*^$]/\\&/g')
+
+          # Pull the matching "## vX.Y (...)" section out of CHANGELOG.md.
+          sed -n "/^## v${ESCAPED} /,/^## v/p" CHANGELOG.md | sed '$ d' | sed '/^---$/d' > release_notes.md
+          if [ ! -s release_notes.md ]; then
+            echo "Release ${TAG}" > release_notes.md
+          fi
+
+          {
+            echo ""
+            echo "### Firmware Versions"
+            echo "- Main Piglet (XIAO S3/C5/C6/C3): \`$(grep -oE '#define FIRMWARE_VERSION "[^"]+"' "Arduino Files/Piglet/Globals.h" | sed -E 's/.*"(.*)"/\1/')\`"
+            echo "- T-Dongle C5: \`$(grep -oE '#define FIRMWARE_VERSION "[^"]+"' "TDongleC5_Piglet/TDongleC5_Piglet.ino" | sed -E 's/.*"(.*)"/\1/')\`"
+            echo "- PigletNode: \`$(grep -oE '#define FIRMWARE_VERSION "[^"]+"' "PigletNode/PigletNode.ino" | sed -E 's/.*"(.*)"/\1/')\`"
+          } >> release_notes.md
+
+          PREV_TAG=$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)
+          if [ -n "$PREV_TAG" ]; then
+            echo "" >> release_notes.md
+            echo "**Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${TAG}" >> release_notes.md
+          fi
+
+          echo "----- release notes -----"
+          cat release_notes.md
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          name: ${{ github.event.inputs.tag || github.ref_name }}
+          body_path: release_notes.md
+          draft: false
+          files: release_assets/*

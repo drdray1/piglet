@@ -14,6 +14,9 @@ forward observations to a single Core, which GPS-stamps and logs them.
 | 4 | `TEXT` | Node → Core | 212 | Wi-Fi observation, CSV `BSSID,SSID,AUTH,CH,RSSI,W` |
 | 5 | `ADMIN` | Core → Node | varies | Channel/role/transmit-slot assignment |
 | 6 | `BLE_OBS` | Node → Core | **212** | BLE observation (Piglet extension) |
+| `0x25` | `OTA_BEGIN` | Core → Node | packed | Start a Core-pushed firmware update |
+| `0x26` | `OTA_DATA` | Core → Node | packed | One firmware chunk |
+| `0x27` | `OTA_ACK` | Node → Core | packed | Cumulative OTA ack / status |
 
 Types 1–4 are unchanged from the upstream JCMK protocol. **Type 5 carries a
 backward-compatible Piglet extension** (a trailing `role` byte, see below).
@@ -86,8 +89,10 @@ Piglet Core ignores both.
 ## Piglet marker and transmit slots (upstream v2.62)
 
 `CORE_REQUEST`, `CORE_REPLY` and `HEARTBEAT` carry the 7-byte text `PIGLET1`
-(`len` = 7) from the main firmware and the T-Dongle. Third-party peers never
-read that payload. When **both** ends have seen the marker:
+from the main firmware and the T-Dongle. Since upstream v3.02 the marker is
+followed by a 1-byte board type and a fixed-width firmware version so a Core
+can push the matching OTA image. Third-party peers never read that payload.
+When **both** ends have seen the marker:
 
 - the node sends `HEARTBEAT`, `TEXT` and `BLE_OBS` **unicast** to the Core (real
   link-layer ACK/retry) instead of broadcast;
@@ -131,3 +136,11 @@ The Core never trusts `observedAtMsRel` for geotagging — it stamps each forwar
 observation with its own GPS fix and UTC time, identical to the Wi-Fi `TEXT` path
 (nodes carry no GPS). Pack/unpack is via `jcmkBleBuild` / `jcmkBleParse`, covered
 by `test/test_jcmk_ble.cpp`.
+
+## Core-pushed OTA (upstream v3.02)
+
+Types `0x25`/`0x26`/`0x27` (`OtaProto.h`) sit above the JCMK/Biscuit range, so
+third-party peers ignore them. A Core reads `/Firmware/<Board>.ota.bin` from SD
+and pushes it to a paired node. The node checks SHA-256 before switching boot
+partition. Boards still on the old single-app Huge APP scheme report that they
+have no OTA slot.

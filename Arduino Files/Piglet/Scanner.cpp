@@ -38,11 +38,13 @@ static void processScanResults(int n) {
   if (n <= 0) { WiFi.scanDelete(); return; }
 
   String firstSeen = iso8601NowUTC();
-  // captureGpsFix() applies the last-known-position cache below, so BLE and
-  // mesh-forwarded rows get the same treatment as Wi-Fi ones.
+  // captureGpsFix() applies the last-known-position cache and gpsCoordIsValid(),
+  // so BLE and mesh-forwarded rows get the same treatment as Wi-Fi ones.
   GpsFix g = captureGpsFix();
+  bool havePosition = gpsCoordIsValid(g.lat, g.lon);
 
   uint32_t wrote = 0;
+  uint32_t skipped = 0;
   for (int i = 0; i < n; i++) {
     // Periodic cooperative yield so a large batch (dense-area scan) doesn't
     // monopolize the CPU between appendWigleRow()'s own flush-triggered yields.
@@ -72,6 +74,12 @@ static void processScanResults(int n) {
     if (is2g) networksFound2G++;
     else      networksFound5G++;
 
+    // Never fabricate a position (0,0 or otherwise) -- if there's no
+    // trustworthy fix or cached last-known-good location yet, skip logging
+    // this network entirely rather than writing "Null Island". It'll be
+    // logged on a later scan cycle once a real position is available.
+    if (!havePosition) { skipped++; continue; }
+
     if (appendWigleRow(mac, ssid, authStr, firstSeen, ch, rssi, g.lat, g.lon, g.altM, g.accM)) wrote++;
   }
 
@@ -81,6 +89,9 @@ static void processScanResults(int n) {
   // Minimises data loss if the device loses power between scan cycles.
   if (wrote > 0 && sdOk && logFile) logFile.flush();
 
+  if (skipped > 0) {
+    Serial.printf("[SCAN] %u network(s) not logged -- no valid GPS position yet (never writes 0,0)\n", (unsigned)skipped);
+  }
   Serial.printf("[SCAN] Wrote %lu rows\n", (unsigned long)wrote);
 }
 

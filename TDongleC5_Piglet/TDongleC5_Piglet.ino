@@ -36,6 +36,7 @@
 #include <vector>
 #include <unordered_set>
 #include <deque>
+#include <functional>
 #include <time.h>
 #include <math.h>
 #include <esp_now.h>
@@ -43,6 +44,66 @@
 #include "driver/gpio.h"
 #include "soc/gpio_sig_map.h"
 #include "esp32-hal-matrix.h"
+#include "YieldSched.h"
+#include "OtaProto.h"
+#include <Update.h>
+#include "mbedtls/sha256.h"
+#include "mbedtls/platform.h"
+#include "esp_heap_caps.h"
+#include <stdarg.h>
+
+// ---- Core-side OTA engine types ----
+// Defined here, at the very top of the file, rather than alongside the
+// coreOta* functions further down: the Arduino .ino preprocessor auto-
+// generates function prototypes near the top of the file (before most of
+// the sketch has been parsed), so any top-level function whose signature
+// uses a type defined later in the file fails to compile (see
+// biscuitSetChannels()'s comment below for the same issue). Defining these
+// types up front avoids that for coreOtaLoadOne()/coreOtaClose()/coreOtaStatus().
+enum class CoreOtaPhase : uint8_t { Idle, Starting, Sending, Done, Failed };
+struct CoreOtaStatus {
+  CoreOtaPhase phase;
+  int8_t       nodeIdx;      // roster index being updated, -1 if none
+  uint32_t     sentBytes;    // bytes acknowledged by the node so far
+  uint32_t     totalBytes;
+  char         msg[28];      // short human-readable result / failure reason
+  char         loadMsg[28];  // per-board-type summary of what's staged on SD
+};
+// Per-board-type image, preloaded from the Core's SD card at boot.
+struct CoreOtaImage {
+  uint8_t     boardType;    // PigletBoardType this file is for
+  const char* path;         // /Firmware/<Board>.ota.bin
+  const char* label;        // short tag for status messages
+  uint8_t*    image;        // whole image in PSRAM, null if not loaded
+  uint32_t    size;
+  uint16_t    chunks;
+  uint8_t     sha[32];
+  char        failMsg[28];  // why this image is not loaded
+};
+
+// On-device "Update Nodes through Core?" prompt status, read by
+// drawPageMeshNode() and pollButton(). Defined here (not alongside the
+// coreUpdate* functions further down) for the same top-of-file-prototype
+// reason as CoreOtaStatus above.
+struct CoreUpdatePromptStatus {
+  bool     promptActive;       // true while the 30s confirm window is open
+  uint32_t promptRemainingMs;  // time left in the confirm window, valid when promptActive
+  uint8_t  pendingCount;       // nodes queued for update (including the one currently pushing)
+  bool     pushActive;         // a coreOta transfer for this queue is in flight
+  uint8_t  pushNodeIdx;        // coreNodes[] index being pushed, valid when pushActive
+};
+
+// Per-file, per-service upload status (see UploadService/FileUploadState
+// usage further down) -- defined here for the same top-of-file-prototype
+// reason as CoreOtaStatus above: loadUploadState()/markServiceDone()/
+// allConfiguredServicesDone() use these types in their signatures, and
+// Arduino's auto-generated prototypes are inserted above this point.
+enum class UploadService { Wigle, Wdgw, Wardrift };
+struct FileUploadState {
+  bool wigleDone    = false;
+  bool wdgwDone     = false;
+  bool wardriftDone = false;
+};
 
 // Piglet parity headers (pure C / POD — no extra library deps).
 // Order matters: BleScanner.h defines BleObservation, which JcmkBle.h needs;
@@ -72,7 +133,7 @@
 #endif
 
 // Firmware version
-#define FIRMWARE_VERSION "v2.635"
+#define FIRMWARE_VERSION "v3.12"
 
 // ---------------- Pins (T-DONGLE C5) ----------------
 struct PinMap {
@@ -144,6 +205,24 @@ static int tftTextWidth(const char* txt, int textSize = 1) {
   return strlen(txt) * 6 * textSize;  // 6px per char at size 1
 }
 
+// ---------------- TLS memory (PSRAM) ----------------
+// mbedTLS's own per-session buffers (TLS record read/write buffers, X.509
+// cert parsing, ECDHE/RSA handshake scratch space) normally come from the
+// same general internal-RAM pool that MALLOC_CAP_DMA is carved from -- the
+// narrow region the hardware AES/crypto driver needs for its own small
+// per-operation DMA descriptor, separate from this. Every TLS session's
+// worth of mbedTLS buffers competing with that pool is exactly what causes
+// the intermittent "esp-aes: Failed to allocate memory" connect failures
+// already worked around elsewhere via retry loops (see logDmaHeap()).
+// Falls back to internal RAM if PSRAM is briefly exhausted, so this can
+// never turn a would-have-succeeded allocation into a failure.
+static void* tlsCallocPsram(size_t n, size_t size) {
+  void* p = heap_caps_calloc(n, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!p) p = heap_caps_calloc(n, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  return p;
+}
+static void tlsFreeAny(void* p) { heap_caps_free(p); }
+
 // ---------------- GPS ----------------
 TinyGPSPlus gps;
 HardwareSerial GPSSerial(1);
@@ -163,6 +242,13 @@ struct Config {
   String speedUnits    = "kmh";
   // WDGoWars API key from https://wdgwars.pl/profile
   String wdgwarsApiKey;
+  // Wardrift API key (wdk_...) from wardrift.net, sent as X-API-Key. The CSV
+  // file is uploaded as-is (raw body, Content-Type: text/csv, X-File-Name
+  // header) to POST /v1/ingest/signals. This endpoint caps files at 10 MiB;
+  // larger CSVs are skipped for Wardrift but still attempted on
+  // WDGoWars/WiGLE, which have higher limits. Runs 2nd in the upload chain:
+  // after WDGoWars, before WiGLE.
+  String wardriftApiKey;
   // Boot auto-upload limit: -1=all, 0=disabled, 1+=capped
   int maxBootUploads   = 25;
   // Optional device name shown in WiGLE header and filename
@@ -213,6 +299,30 @@ struct Config {
   // result while wardriving, the device stops scanning, connects to it, and
   // uploads pending CSVs automatically.
   bool uploadOnNetworkSeen = true;
+  // Wardrive Go / WarBLE Go BLE bridge. When true, the Mesh Node/Core page
+  // (and only that page) advertises a RocketGod "iosESP" BLE bridge so the
+  // Wardrive Go / WarBLE Go phone app can pair and plot APs live: Node pushes
+  // its own scan finds + GPS, Core pushes every node-forwarded AP + its own
+  // GPS. Default off.
+  bool wardriveGoBridge = false;
+  // When true: a headless PigletNode (PIGLET_BOARD_NODE, no display/buttons
+  // of its own) that connects to this Core running older firmware is
+  // automatically pushed the staged /Firmware/PigletNode.ota.bin image over
+  // ESP-NOW, with no on-device confirmation (there's no screen to confirm
+  // on). XIAO-based nodes (Piglet/TDongleC5_Piglet) always get the on-screen
+  // "Update Nodes through Core?" confirm prompt instead. Use an SD card
+  // rated at least 16GB for sustained-write reliability. Default off.
+  bool autoUpdateHeadlessNodes = false;
+  // When true (default): CSVs are gzip-compressed before upload to WiGLE
+  // (one combined/merged archive per batch) and WDGoWars (each file
+  // individually compressed, since it cannot accept a multi-file archive).
+  // Wardrift uploads are ALWAYS sent uncompressed regardless of this
+  // setting -- its /v1/ingest/signals endpoint does not honor
+  // Content-Encoding: gzip (confirmed in the field: a gzip body comes back
+  // HTTP 400 "file did not contain supported signal rows"). Escape hatch in
+  // case WiGLE/WDGoWars ever reject the gzip framing too -- flip off to
+  // fall back to plain uncompressed uploads for those without a rebuild.
+  bool gzipUploads = true;
 };
 
 Config cfg;
@@ -242,13 +352,14 @@ static const uint32_t GPS_CACHE_MAX_MS = 180000UL;  // discard cache after 3 min
 // (struct GpsFix lives in GpsFix.h — see the note there on auto-prototypes.)
 static GpsFix captureGpsFix() {
   GpsFix g{0, 0, 0, 0};
-  if (gpsHasFix) {
+  if (gpsHasFix && gpsCoordIsValid(gps.location.lat(), gps.location.lng())) {
     g.lat  = gps.location.lat();
     g.lon  = gps.location.lng();
     g.altM = gps.altitude.isValid() ? gps.altitude.meters() : 0.0;
     g.accM = gps.hdop.isValid()     ? gps.hdop.hdop()       : 0.0;
     // lastLat/lastLon is maintained by loop() — no update here.
-  } else if (lastGpsValid && (millis() - lastGpsValidMs) <= GPS_CACHE_MAX_MS) {
+  } else if (lastGpsValid && (millis() - lastGpsValidMs) <= GPS_CACHE_MAX_MS &&
+             gpsCoordIsValid(lastLat, lastLon)) {
     g.lat = lastLat; g.lon = lastLon; g.altM = lastAlt; g.accM = lastAcc;
   }
   return g;
@@ -289,6 +400,11 @@ static bool apClientSeen = false;
 static bool apWindowActive = false;
 static const uint32_t AP_WINDOW_MS = 60000UL;
 
+// Set by handleRoot() the moment the Web UI's page is loaded -- used by
+// waitForCoreBootWindowOrTimeout() to detect that an operator has reached
+// the device during the boot-time Core-mode connect window.
+static bool webUiClientSeen = false;
+
 // Extended AP window — 5 min rolling timer, driven by the WebUI keep-alive modal
 static bool     apExtended           = false;
 static uint32_t apExtendedStartMs    = 0;
@@ -321,25 +437,46 @@ static String   uploadTargetName  = "";  // shown on TFT during upload
 static int      wigleTokenStatus  = 0;
 static int      wigleLastHttpCode = 0;
 
+// ---------------- Firmware Update State ----------------
+// Declared here (well before the Firmware Update implementation section
+// further down) because updateTFT()/pollButton() need to reference these to
+// drive the on-device "Press button to download/install" flow, and -- unlike
+// function signatures -- Arduino's auto-prototype generator does not forward-
+// declare plain global variables, so they must physically precede any use.
+static bool     fwUpdateChecked = false;
+static bool     fwUpdateAvailable = false;
+static String   fwAvailableVersion = "";
+static String   fwReleaseNotes = "";
+static String   fwCheckError = "";
+
+static bool     fwDownloading = false;
+static bool     fwDownloaded = false;
+static String   fwDownloadStage = "";
+static uint32_t fwDownloadedBytes = 0;
+static uint32_t fwDownloadTotalBytes = 0;
+static String   fwDownloadError = "";
+
+static bool     fwInstalling = false;
+static String   fwInstallError = "";
+
 static const char* WDGWARS_HOST = "wdgwars.pl";
 static const uint16_t WDGWARS_PORT = 443;
 
-// A 202 response only means the CSV was received and queued for import —
-// it does NOT mean the server has finished processing it. Blocking the
-// upload loop for up to 45 s per file waiting on that made both WDGoWars
-// and WiGLE uploads (which run right after it, for the same file) look
-// hung even though the file had already reached the server. Instead, the
-// job is queued here and checked opportunistically from loop() via
-// wdgwarsServicePendingJobs(), without blocking anything.
-struct WdgwarsPendingJob {
-  int      jobId;
-  String   filename;
-  uint32_t queuedAtMs;
-  uint32_t lastCheckMs;
-};
-static std::vector<WdgwarsPendingJob> wdgwarsPendingJobs;
-static const uint32_t WDGWARS_JOB_CHECK_INTERVAL_MS = 4000;            // min gap between checks
-static const uint32_t WDGWARS_JOB_MAX_AGE_MS        = 5UL * 60UL * 1000UL; // give up after 5 min
+static const char* WARDRIFT_HOST = "wardrift.net";
+static const uint16_t WARDRIFT_PORT = 443;
+
+// Logs free/largest-contiguous MALLOC_CAP_DMA heap -- the narrower pool the
+// hardware AES/DMA driver allocates its (small) per-operation descriptors
+// from, separate from general MALLOC_CAP_INTERNAL free heap. A failed
+// client.connect() with plenty of MALLOC_CAP_INTERNAL free but a tight or
+// zero MALLOC_CAP_DMA pool is the "esp-aes: Failed to allocate memory"
+// signature; called on every failed TLS connect attempt below so the next
+// occurrence has concrete numbers instead of a guess.
+static void logDmaHeap(const char* tag) {
+  Serial.printf("[HEAP] %s: dmaFree=%u dmaLargest=%u\n", tag,
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
+}
 
 static const char* WIGLE_HOST = "api.wigle.net";
 static const uint16_t WIGLE_PORT = 443;
@@ -433,10 +570,63 @@ static void ledTick() {
 }
 
 // ---------------- Helpers ----------------
+
+// Routes ArduinoJson's JsonDocument allocations to PSRAM (MALLOC_CAP_SPIRAM)
+// instead of the library's default malloc()-backed internal heap. On this
+// chip, plain malloc() (and therefore every un-annotated JsonDocument used
+// across the Web UI's status/files/mesh/update JSON handlers) pulls from the
+// same general internal RAM pool that MALLOC_CAP_DMA is carved from -- the
+// narrow region the WiFi/crypto hardware needs for TLS handshakes. Every one
+// of those JSON buffers competed with and fragmented that pool, even though
+// none of them actually need DMA capability. Moving them to PSRAM frees that
+// headroom for TLS instead. Defined here, near the top of the file, since
+// Arduino's auto-prototype generator needs the class fully defined before
+// any of the many handlers further down that use it.
+class PsramJsonAllocator : public ArduinoJson::Allocator {
+ public:
+  void* allocate(size_t size) override {
+    return heap_caps_malloc(size, MALLOC_CAP_SPIRAM);
+  }
+  void deallocate(void* ptr) override {
+    heap_caps_free(ptr);
+  }
+  void* reallocate(void* ptr, size_t new_size) override {
+    return heap_caps_realloc(ptr, new_size, MALLOC_CAP_SPIRAM);
+  }
+};
+static ArduinoJson::Allocator* psramJsonAllocator() {
+  static PsramJsonAllocator instance;
+  return &instance;
+}
+
 static String pathBasename(const String& p) {
   int slash = p.lastIndexOf('/');
   if (slash < 0) return p;
   return p.substring(slash + 1);
+}
+
+// True for dot-prefixed entries (the .gzscratch gzip scratch directory, the
+// .upload_state.cfg per-file upload ledger) -- internal housekeeping, never
+// user wardriving data. Used by both the upload path (collectEligibleCsvs())
+// and "Delete All" (handleDeleteAll()) so neither ever reads, uploads, or
+// deletes these, regardless of what extension (if any) a future
+// housekeeping file ends up using.
+static bool isHiddenSdEntry(const String& basename) {
+  return basename.length() > 0 && basename[0] == '.';
+}
+
+// Rejects exact Null Island (0,0 -- a real location in the Gulf of Guinea,
+// virtually certain to be a GPS-less sentinel rather than a genuine fix for
+// a wardriving device), any coordinate outside the physically possible
+// range for latitude/longitude, and non-finite values from corrupted GPS
+// data. Used everywhere a position is about to be cached or logged so a
+// bad value can never end up in a CSV row.
+static bool gpsCoordIsValid(double lat, double lon) {
+  if (!isfinite(lat) || !isfinite(lon)) return false;
+  if (lat < -90.0 || lat > 90.0) return false;
+  if (lon < -180.0 || lon > 180.0) return false;
+  if (lat == 0.0 && lon == 0.0) return false;  // Null Island / no-fix sentinel
+  return true;
 }
 
 static String authModeToString(wifi_auth_mode_t m) {
@@ -507,6 +697,7 @@ static void cfgAssignKV(const String& k, const String& v) {
   else if (k == "scanMode") { if (v == "aggressive" || v == "powersaving") cfg.scanMode = v; }
   else if (k == "speedUnits") { String vv = v; vv.toLowerCase(); if (vv == "kmh" || vv == "mph") cfg.speedUnits = vv; }
   else if (k == "wdgwarsApiKey")   cfg.wdgwarsApiKey = v;
+  else if (k == "wardriftApiKey")  cfg.wardriftApiKey = v;
   else if (k == "maxBootUploads") { int n = v.toInt(); if (n >= -1) cfg.maxBootUploads = n; }
   else if (k == "deviceName")      cfg.deviceName = v;
   else if (k == "meshModeOnBoot") { String vv = v; vv.toLowerCase(); if (vv == "core" || vv == "node" || vv == "none") cfg.meshModeOnBoot = vv; }
@@ -539,6 +730,18 @@ static void cfgAssignKV(const String& k, const String& v) {
     String vv = v; vv.toLowerCase();
     cfg.uploadOnNetworkSeen = (vv == "true" || vv == "1");
   }
+  else if (k == "wardriveGoBridge") {
+    String vv = v; vv.toLowerCase();
+    cfg.wardriveGoBridge = (vv == "true" || vv == "1");
+  }
+  else if (k == "autoUpdateHeadlessNodes") {
+    String vv = v; vv.toLowerCase();
+    cfg.autoUpdateHeadlessNodes = (vv == "true" || vv == "1");
+  }
+  else if (k == "gzipUploads") {
+    String vv = v; vv.toLowerCase();
+    cfg.gzipUploads = (vv == "true" || vv == "1");
+  }
 }
 
 // Resolve a node's scan role: explicit node.<mac> entry, else nodeDefaultRole.
@@ -564,6 +767,8 @@ static bool saveConfigToSD() {
   f.print("scanMode=");        f.println(cfg.scanMode);
   f.print("speedUnits=");      f.println(cfg.speedUnits);
   f.print("wdgwarsApiKey=");   f.println(cfg.wdgwarsApiKey);
+  f.println("# Wardrift API key (wdk_...) from wardrift.net, sent as X-API-Key.");
+  f.print("wardriftApiKey=");  f.println(cfg.wardriftApiKey);
   f.println("# Boot auto-upload limit: -1=all, 0=disabled, 1+=capped");
   f.print("maxBootUploads=");  f.println(cfg.maxBootUploads);
   f.println("# Device name: shown in WiGLE header and filename (optional)");
@@ -598,6 +803,18 @@ static bool saveConfigToSD() {
   }
   f.println("# Connect + upload automatically when the home SSID is seen while wardriving.");
   f.print("uploadOnNetworkSeen="); f.println(cfg.uploadOnNetworkSeen ? "true" : "false");
+
+  f.println("# Wardrive Go / WarBLE Go BLE bridge -- active only on the Mesh Node/Core page.");
+  f.print("wardriveGoBridge="); f.println(cfg.wardriveGoBridge ? "true" : "false");
+
+  f.println("# Auto-push firmware to out-of-date headless PigletNode nodes (no on-screen");
+  f.println("# confirm -- they have no display). XIAO nodes always use the on-device");
+  f.println("# confirm prompt instead. Use an SD card rated at least 16GB.");
+  f.print("autoUpdateHeadlessNodes="); f.println(cfg.autoUpdateHeadlessNodes ? "true" : "false");
+
+  f.println("# Gzip-compress CSVs before upload (WiGLE: one merged archive per batch;");
+  f.println("# WDGoWars/Wardrift: each file individually). Default true.");
+  f.print("gzipUploads="); f.println(cfg.gzipUploads ? "true" : "false");
 
   f.flush(); f.close();
   Serial.println("[CFG] Saved OK");
@@ -667,9 +884,19 @@ static String normalizeSdPath(const char* dir, const char* nameIn) {
   return d + "/" + n;
 }
 
-// Row limit per CSV: ~120 bytes/row x 100k = ~12 MB, under WDGoWars 15 MB cap.
+// Row limit per CSV -- a loose secondary safeguard; CSV_MAX_BYTES below is
+// the real, byte-accurate cap that rotation actually relies on.
 static const uint32_t CSV_MAX_ROWS = 100000;
 static uint32_t       csvRowCount  = 0;
+
+// Byte limit per CSV file: rotates well before the Wardrift API's hard
+// 10 MiB (10,485,760-byte) cap on POST /v1/ingest/signals, with roughly 1 MiB
+// of margin to absorb header overhead and the one extra row that can land
+// before rotation is detected on the next call. Also comfortably under the
+// WDGoWars 15 MB cap. Tracked from the actual bytes logFile.println() reports
+// writing, not estimated from row count, so this is an exact guarantee.
+static const uint32_t CSV_MAX_BYTES = 9UL * 1024UL * 1024UL;  // 9 MiB
+static uint32_t       csvByteCount  = 0;
 
 // Sanitise device name for filename/header use
 static String tdongleSanitiseName(const String& raw) {
@@ -735,6 +962,7 @@ static bool openLogFile() {
   logFile.println("MAC,SSID,AuthMode,FirstSeen,Channel,Frequency,RSSI,CurrentLatitude,CurrentLongitude,AltitudeMeters,AccuracyMeters,RCOIs,MfgrId,Type");
   logFile.flush();
   csvRowCount = 0;
+  csvByteCount = 0;  // header bytes are negligible against the multi-MB cap
   return true;
 }
 
@@ -810,6 +1038,7 @@ static bool writeCsvLine(const char* line, size_t len) {
   digitalWrite(PINS.tft_cs, HIGH);
   size_t written = logFile.println(line);
   csvRowCount++;
+  csvByteCount += (uint32_t)written;  // 0 on a failed write, so no false accumulation
 
   // Detect silent write failure — if println() returns 0 for a non-empty line,
   // the SD card or file handle is broken. Attempt to reopen the log file once;
@@ -859,6 +1088,13 @@ static bool appendWigleRow(const String& mac, const String& ssid, const String& 
                            double lat, double lon, double altM, double accM) {
   if (!sdOk || !logFile) return false;
 
+  // Final backstop: never persist Null Island (0,0), an out-of-range
+  // coordinate, or a non-finite value from corrupted GPS data.
+  if (!gpsCoordIsValid(lat, lon)) {
+    Serial.printf("[SD] appendWigleRow: rejected invalid coordinate (%.6f, %.6f) -- row not written\n", lat, lon);
+    return false;
+  }
+
   // Skip logging for any SSID present in the whitelist (exact, case-sensitive match)
   if (cfgSsidWhitelisted(ssid)) return false;
 
@@ -878,9 +1114,12 @@ static bool appendWigleRow(const String& mac, const String& ssid, const String& 
     if (!gWigleSeen.firstTime(mac)) return false;
   }
 
-  // Rotate CSV before it exceeds the WDGoWars 15 MB upload limit
-  if (csvRowCount >= CSV_MAX_ROWS) {
-    Serial.println("[SD] CSV row limit reached, rotating log file");
+  // Rotate before the file grows past the byte cap (the real Wardrift-size
+  // guarantee) or the loose row-count safeguard, whichever comes first.
+  if (csvByteCount >= CSV_MAX_BYTES || csvRowCount >= CSV_MAX_ROWS) {
+    Serial.printf("[SD] CSV %s limit reached (%u bytes, %u rows), rotating log file\n",
+                  (csvByteCount >= CSV_MAX_BYTES) ? "byte" : "row",
+                  (unsigned)csvByteCount, (unsigned)csvRowCount);
     closeLogFile();
     if (!openLogFile()) return false;
   }
@@ -925,6 +1164,11 @@ static void appendBleRow(const String& bda, const String& name, uint8_t addrType
                          const String& serviceUuids, uint16_t mfgrId) {
   if (!sdOk || !logFile) return;
 
+  if (!gpsCoordIsValid(lat, lon)) {
+    Serial.printf("[SD] appendBleRow: rejected invalid coordinate (%.6f, %.6f) -- row not written\n", lat, lon);
+    return;
+  }
+
   if (cfgSsidWhitelisted(name)) return;
   if (bda.length() >= 17) {
     uint8_t bl[6];
@@ -932,9 +1176,10 @@ static void appendBleRow(const String& bda, const String& name, uint8_t addrType
     if (cfgBlacklistedMac(bl)) return;
   }
 
-  // Rotate CSV before it exceeds the WDGoWars 15 MB upload limit
-  if (csvRowCount >= CSV_MAX_ROWS) {
-    Serial.println("[SD] CSV row limit reached, rotating log file");
+  if (csvByteCount >= CSV_MAX_BYTES || csvRowCount >= CSV_MAX_ROWS) {
+    Serial.printf("[SD] CSV %s limit reached (%u bytes, %u rows), rotating log file\n",
+                  (csvByteCount >= CSV_MAX_BYTES) ? "byte" : "row",
+                  (unsigned)csvByteCount, (unsigned)csvRowCount);
     closeLogFile();
     if (!openLogFile()) return;
   }
@@ -1036,6 +1281,7 @@ static void bleBegin() {
   bleFifoMax = cfg.bleMaxResults ? cfg.bleMaxResults : 200;
   if (!bleDedupe) bleDedupe = new BleDedupe(bleFifoMax);
 
+  // init() is a no-op if the Wardrive Go bridge already brought NimBLE up.
   NimBLEDevice::init("piglet-dongle");
   NimBLEDevice::setPower(ESP_PWR_LVL_P9);
   NimBLEScan* scan = NimBLEDevice::getScan();
@@ -1087,10 +1333,490 @@ static size_t bleConsume(std::vector<BleObservation>& out) {
 // Forward declarations needed by WDGoWars and WiGLE batch functions
 static void tftWigleUploadScreen(uint32_t done, uint32_t total, const String& filename);
 static void forceStatusFullRedraw();
-static void wdgwarsServicePendingJobs();
-static void wdgwarsDrainPendingJobs(uint32_t budgetMs);
 static bool initSD_SharedSPI();
 static bool sdTryRecover();
+
+// ================================================================
+//  Real gzip compression (RFC 1952) via the ESP32 ROM's built-in miniz
+//  DEFLATE compressor (tdefl_compress/tdefl_init) -- these symbols live in
+//  the chip's boot ROM (confirmed present at fixed addresses in the linked
+//  build) and cost zero flash/IRAM; the only overhead is a one-time ~160KB
+//  tdefl_compressor allocation from PSRAM while compressing. Used to shrink
+//  CSVs before they go out over the air to WiGLE/WDGoWars/Wardrift. This is
+//  real compression, unlike the zero-ratio "stored block" gzip framing used
+//  by the /downloadAll-style browser-download helpers on other boards.
+//
+//  Arduino-ESP32 doesn't bundle ESP-IDF's esp_rom/include/miniz.h, so the
+//  exact struct layout/prototypes below are ported from that header
+//  (trimmed to just the low-level tdefl_init()/tdefl_compress() pieces
+//  actually used here) -- this layout MUST match the ROM's compiled
+//  version exactly, since we're calling directly into ROM code that
+//  reads/writes these fields.
+// ================================================================
+extern "C" {
+
+typedef unsigned char  gz_mz_uint8;
+typedef unsigned short gz_mz_uint16;
+typedef unsigned int   gz_mz_uint32;
+typedef unsigned int   gz_mz_uint;
+typedef int            gz_mz_bool;
+
+enum {
+  GZ_TDEFL_LZ_DICT_SIZE = 32768, GZ_TDEFL_MAX_MATCH_LEN = 258,
+  GZ_TDEFL_MAX_HUFF_TABLES = 3, GZ_TDEFL_MAX_HUFF_SYMBOLS = 288,
+  GZ_TDEFL_LZ_CODE_BUF_SIZE = 24 * 1024,
+  GZ_TDEFL_OUT_BUF_SIZE = (GZ_TDEFL_LZ_CODE_BUF_SIZE * 13) / 10,
+  GZ_TDEFL_LZ_HASH_BITS = 12, GZ_TDEFL_LZ_HASH_SIZE = 1 << GZ_TDEFL_LZ_HASH_BITS
+};
+
+typedef gz_mz_bool (*gz_tdefl_put_buf_func_ptr)(const void* pBuf, int len, void* pUser);
+
+typedef enum {
+  GZ_TDEFL_STATUS_BAD_PARAM = -2, GZ_TDEFL_STATUS_PUT_BUF_FAILED = -1,
+  GZ_TDEFL_STATUS_OKAY = 0, GZ_TDEFL_STATUS_DONE = 1
+} gz_tdefl_status;
+
+typedef enum {
+  GZ_TDEFL_NO_FLUSH = 0, GZ_TDEFL_SYNC_FLUSH = 2, GZ_TDEFL_FULL_FLUSH = 3, GZ_TDEFL_FINISH = 4
+} gz_tdefl_flush;
+
+typedef struct {
+  gz_tdefl_put_buf_func_ptr m_pPut_buf_func;
+  void* m_pPut_buf_user;
+  gz_mz_uint m_flags, m_max_probes[2];
+  int m_greedy_parsing;
+  gz_mz_uint m_adler32, m_lookahead_pos, m_lookahead_size, m_dict_size;
+  gz_mz_uint8 *m_pLZ_code_buf, *m_pLZ_flags, *m_pOutput_buf, *m_pOutput_buf_end;
+  gz_mz_uint m_num_flags_left, m_total_lz_bytes, m_lz_code_buf_dict_pos, m_bits_in, m_bit_buffer;
+  gz_mz_uint m_saved_match_dist, m_saved_match_len, m_saved_lit, m_output_flush_ofs, m_output_flush_remaining,
+             m_finished, m_block_index, m_wants_to_finish;
+  gz_tdefl_status m_prev_return_status;
+  const void* m_pIn_buf;
+  void* m_pOut_buf;
+  size_t *m_pIn_buf_size, *m_pOut_buf_size;
+  gz_tdefl_flush m_flush;
+  const gz_mz_uint8* m_pSrc;
+  size_t m_src_buf_left, m_out_buf_ofs;
+  gz_mz_uint8 m_dict[GZ_TDEFL_LZ_DICT_SIZE + GZ_TDEFL_MAX_MATCH_LEN - 1];
+  gz_mz_uint16 m_huff_count[GZ_TDEFL_MAX_HUFF_TABLES][GZ_TDEFL_MAX_HUFF_SYMBOLS];
+  gz_mz_uint16 m_huff_codes[GZ_TDEFL_MAX_HUFF_TABLES][GZ_TDEFL_MAX_HUFF_SYMBOLS];
+  gz_mz_uint8 m_huff_code_sizes[GZ_TDEFL_MAX_HUFF_TABLES][GZ_TDEFL_MAX_HUFF_SYMBOLS];
+  gz_mz_uint8 m_lz_code_buf[GZ_TDEFL_LZ_CODE_BUF_SIZE];
+  gz_mz_uint16 m_next[GZ_TDEFL_LZ_DICT_SIZE];
+  gz_mz_uint16 m_hash[GZ_TDEFL_LZ_HASH_SIZE];
+  gz_mz_uint8 m_output_buf[GZ_TDEFL_OUT_BUF_SIZE];
+} gz_tdefl_compressor;
+
+// Low 12 bits = max dictionary-search probes. No zlib-header flag -- gzip
+// wraps a RAW deflate stream with its own header/trailer, not a zlib one.
+static const int GZ_TDEFL_DEFAULT_MAX_PROBES = 128;
+
+gz_tdefl_status tdefl_init(gz_tdefl_compressor* d, gz_tdefl_put_buf_func_ptr pPut_buf_func, void* pPut_buf_user, int flags);
+gz_tdefl_status tdefl_compress(gz_tdefl_compressor* d, const void* pIn_buf, size_t* pIn_buf_size,
+                                void* pOut_buf, size_t* pOut_buf_size, gz_tdefl_flush flush);
+
+}  // extern "C"
+
+// Shared CRC32 (gzip/PNG polynomial, reflected).
+static uint32_t gzipCrc32Update(uint32_t crc, const uint8_t* data, size_t len) {
+  static const uint32_t T[16] = {
+    0x00000000, 0x1DB71064, 0x3B6E20C8, 0x26D930AC,
+    0x76DC4190, 0x6B6B51F4, 0x4DB26158, 0x5005713C,
+    0xEDB88320, 0xF00F9344, 0xD6D6A3E8, 0xCB61B38C,
+    0x9B64C2B0, 0x86D3D2D4, 0xA00AE278, 0xBDBDF21C
+  };
+  crc = ~crc;
+  for (size_t i = 0; i < len; i++) {
+    crc = (crc >> 4) ^ T[(crc ^ data[i]) & 0xF];
+    crc = (crc >> 4) ^ T[(crc ^ (data[i] >> 4)) & 0xF];
+  }
+  return ~crc;
+}
+
+namespace {
+
+struct GzipSink {
+  File out;
+  uint32_t crc = 0;
+  uint32_t isize = 0;
+
+  bool writeHeader() {
+    static const uint8_t hdr[10] = { 0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0, 0xff };
+    return out.write(hdr, 10) == 10;
+  }
+  bool writeCompressed(const uint8_t* buf, size_t n) {
+    if (!n) return true;
+    return out.write(buf, n) == n;
+  }
+  void updateCrc(const uint8_t* raw, size_t n) {
+    crc = gzipCrc32Update(crc, raw, n);
+    isize += (uint32_t)n;
+  }
+  bool writeTrailer() {
+    uint8_t t[8] = {
+      (uint8_t)crc, (uint8_t)(crc >> 8), (uint8_t)(crc >> 16), (uint8_t)(crc >> 24),
+      (uint8_t)isize, (uint8_t)(isize >> 8), (uint8_t)(isize >> 16), (uint8_t)(isize >> 24)
+    };
+    return out.write(t, 8) == 8;
+  }
+};
+
+// Drives the ROM compressor: repeatedly calls readChunk(buf, cap) to pull
+// raw bytes (returns 0 when done), feeds them through tdefl_compress(), and
+// writes compressed output + CRC32/ISIZE via sink. Allocates the (~160KB)
+// gz_tdefl_compressor from PSRAM for the duration of the call.
+bool gzCompressStream(GzipSink& sink, const std::function<int(uint8_t*, size_t)>& readChunk) {
+  gz_tdefl_compressor* comp = (gz_tdefl_compressor*)heap_caps_malloc(sizeof(gz_tdefl_compressor), MALLOC_CAP_SPIRAM);
+  if (!comp) {
+    Serial.println("[GZIP] Failed to allocate tdefl_compressor from PSRAM");
+    return false;
+  }
+
+  // inBuf/outBuf used to be plain stack locals (2048 + 4096 = 6KB). This
+  // function runs deep inside the boot-time call chain (setup() ->
+  // uploadAllPending() -> gzip*ToFile() -> here), and the cumulative stack
+  // usage already built up by that point, plus these 6KB, plus whatever the
+  // ROM tdefl_compress() itself uses internally, was enough to overflow the
+  // default 8KB loopTask stack -- observed in the field as a RISC-V "Stack
+  // protection fault" (stack pointer ended up ~5KB below the task's
+  // allocated stack region). Heap/PSRAM-allocating them instead, right next
+  // to the compressor, keeps this function's own stack frame tiny.
+  uint8_t* inBuf  = (uint8_t*)heap_caps_malloc(2048, MALLOC_CAP_SPIRAM);
+  uint8_t* outBuf = (uint8_t*)heap_caps_malloc(4096, MALLOC_CAP_SPIRAM);
+  if (!inBuf || !outBuf) {
+    Serial.println("[GZIP] Failed to allocate scratch buffers from PSRAM");
+    if (inBuf)  heap_caps_free(inBuf);
+    if (outBuf) heap_caps_free(outBuf);
+    heap_caps_free(comp);
+    return false;
+  }
+
+  if (tdefl_init(comp, nullptr, nullptr, GZ_TDEFL_DEFAULT_MAX_PROBES) != GZ_TDEFL_STATUS_OKAY) {
+    Serial.println("[GZIP] tdefl_init failed");
+    heap_caps_free(inBuf);
+    heap_caps_free(outBuf);
+    heap_caps_free(comp);
+    return false;
+  }
+  if (!sink.writeHeader()) {
+    heap_caps_free(inBuf);
+    heap_caps_free(outBuf);
+    heap_caps_free(comp);
+    return false;
+  }
+
+  bool ok = true;
+  int n;
+  while (ok && (n = readChunk(inBuf, 2048)) > 0) {
+    sink.updateCrc(inBuf, (size_t)n);
+    const uint8_t* inPtr = inBuf;
+    size_t inLeft = (size_t)n;
+    while (ok && inLeft > 0) {
+      size_t inSz = inLeft;
+      size_t outSz = 4096;
+      gz_tdefl_status st = tdefl_compress(comp, inPtr, &inSz, outBuf, &outSz, GZ_TDEFL_NO_FLUSH);
+      if (st != GZ_TDEFL_STATUS_OKAY) { ok = false; break; }
+      if (outSz > 0 && !sink.writeCompressed(outBuf, outSz)) { ok = false; break; }
+      inPtr += inSz;
+      inLeft -= inSz;
+      yield();
+    }
+  }
+
+  if (ok) {
+    gz_tdefl_status st;
+    do {
+      size_t inSz = 0;
+      size_t outSz = 4096;
+      st = tdefl_compress(comp, nullptr, &inSz, outBuf, &outSz, GZ_TDEFL_FINISH);
+      if (outSz > 0 && !sink.writeCompressed(outBuf, outSz)) { ok = false; break; }
+      yield();
+    } while (st == GZ_TDEFL_STATUS_OKAY);
+    if (ok && st != GZ_TDEFL_STATUS_DONE) ok = false;
+  }
+
+  heap_caps_free(inBuf);
+  heap_caps_free(outBuf);
+  heap_caps_free(comp);
+  if (!ok) return false;
+  return sink.writeTrailer();
+}
+
+}  // namespace
+
+// Compresses srcPath into a valid gzip file at dstPath. Returns false on
+// any allocation/SD/compression failure; dstPath is removed in that case.
+static bool gzipCompressFileToFile(const String& srcPath, const String& dstPath) {
+  // The SD/SPI bus wedging after sustained heavy I/O (large batch uploads)
+  // is a known, already-handled condition elsewhere -- every raw upload
+  // function (uploadFileToWdgwars/Wardrift) retries its own SD.open() via
+  // sdTryRecover() for exactly this reason. This whole function retries
+  // once (recovering SD first) if ANY step fails, not just the initial
+  // open: a recovery triggered by one file's open failure (or by an earlier
+  // unrelated gzip call) can leave a file opened *after* it -- e.g. this
+  // call's own freshly-opened `out` -- in a card state that still isn't
+  // fully settled, so the write itself can fail even though the open
+  // succeeded. That failure used to be completely silent (gzCompressStream()
+  // logs nothing on a write failure) and fatal: gzipCompressFileToFile()
+  // just returned false, short-circuiting the caller's `&&` before
+  // uploadFileToWdgwars() ever ran, with zero trace in the log of why that
+  // file was skipped.
+  for (int attempt = 1; attempt <= 2; attempt++) {
+    File in = SD.open(srcPath, FILE_READ);
+    if (!in) {
+      Serial.printf("[GZIP] Cannot open source %s (attempt %d/2)\n", srcPath.c_str(), attempt);
+      // Call sdTryRecover() for its side effect (attempts a real remount
+      // unless rate-limited) but don't gate the retry on its return value --
+      // a `false` here just as often means "skipped, already recovered a
+      // moment ago by an earlier caller" as "a real recovery just failed".
+      if (attempt < 2) { sdTryRecover(); continue; }
+      return false;
+    }
+    if (SD.exists(dstPath)) SD.remove(dstPath);
+    File out = SD.open(dstPath, FILE_WRITE);
+    if (!out) {
+      Serial.printf("[GZIP] Cannot create %s (attempt %d/2)\n", dstPath.c_str(), attempt);
+      in.close();
+      if (attempt < 2) { sdTryRecover(); continue; }
+      return false;
+    }
+
+    GzipSink sink;
+    sink.out = out;
+    bool ok = gzCompressStream(sink, [&](uint8_t* buf, size_t cap) -> int { return in.read(buf, cap); });
+    in.close();
+    out.close();
+    if (!ok) {
+      SD.remove(dstPath);
+      Serial.printf("[GZIP] Compression failed for %s (attempt %d/2)\n", srcPath.c_str(), attempt);
+      if (attempt < 2) { sdTryRecover(); continue; }
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+// Merges multiple WiGLE CSVs into one gzip-compressed archive: the first
+// successfully-opened file's two WiGLE header lines are kept verbatim, the
+// same two lines are stripped from every subsequent file. Files that fail
+// to open are skipped.
+static bool gzipCompressMergedFilesToFile(const std::vector<String>& srcPaths, const String& dstPath) {
+  if (srcPaths.empty()) return false;
+
+  // Retries the whole merge (fresh `out`, restarting from the first source
+  // file) once if the overall compression fails for any reason -- see the
+  // matching comment in gzipCompressFileToFile() for why a per-file-open
+  // recovery alone isn't enough: `out` is opened once, up front, for the
+  // entire merge, so a recovery triggered mid-merge by one file's open
+  // failure can leave that already-open `out` handle invalidated by the
+  // SD.end()/remount underneath it, failing every write for the rest of
+  // the merge even though the per-file open itself was successfully
+  // recovered.
+  for (int attempt = 1; attempt <= 2; attempt++) {
+    if (SD.exists(dstPath)) SD.remove(dstPath);
+    File out = SD.open(dstPath, FILE_WRITE);
+    if (!out) {
+      Serial.printf("[GZIP] Cannot create %s (attempt %d/2)\n", dstPath.c_str(), attempt);
+      // See the matching comment in gzipCompressFileToFile() for why the
+      // retry isn't gated on sdTryRecover()'s return value.
+      if (attempt < 2) { sdTryRecover(); continue; }
+      return false;
+    }
+
+    GzipSink sink;
+    sink.out = out;
+
+    size_t nextIdx = 0;
+    File cur;
+    bool headerWritten = false;  // set once the merged output has its first byte
+
+    bool ok = gzCompressStream(sink, [&](uint8_t* buf, size_t cap) -> int {
+      for (;;) {
+        if (cur) {
+          int n = cur.read(buf, cap);
+          if (n > 0) { headerWritten = true; return n; }
+          cur.close();
+        }
+        if (nextIdx >= srcPaths.size()) return 0;
+        cur = SD.open(srcPaths[nextIdx], FILE_READ);
+        if (!cur) {
+          // Same SD-bus-recovery rationale as gzipCompressFileToFile() above
+          // -- always retry the open after calling sdTryRecover(), regardless
+          // of whether it was rate-limited.
+          Serial.printf("[GZIP] Cannot open %s -- attempting SD recovery\n", srcPaths[nextIdx].c_str());
+          sdTryRecover();
+          cur = SD.open(srcPaths[nextIdx], FILE_READ);
+        }
+        nextIdx++;
+        if (!cur) continue;  // skip a file that still fails to open, try the next one
+        if (headerWritten) {
+          if (cur.available()) cur.readStringUntil('\n');
+          if (cur.available()) cur.readStringUntil('\n');
+        }
+      }
+    });
+
+    if (cur) cur.close();
+    out.close();
+    if (!ok) {
+      SD.remove(dstPath);
+      Serial.printf("[GZIP] Merged compression failed (attempt %d/2)\n", attempt);
+      if (attempt < 2) { sdTryRecover(); continue; }
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+// ================================================================
+//  Per-file, per-service upload status ledger
+//  Tracks which upload services each CSV has already succeeded against, so
+//  a failure against one service (e.g. WDGoWars) never blocks or
+//  re-triggers the others (WiGLE/Wardrift) for that same file. Persisted
+//  in a small plain-text ledger at /logs/.upload_state.cfg (one line per
+//  filename: "name|wigle|wdgw|wardrift", each field 1=done or 0=pending).
+//  UploadService/FileUploadState themselves are defined near the top of
+//  the file -- see the comment there for why.
+// ================================================================
+namespace {
+
+struct UploadLedgerEntry {
+  String filename;
+  bool   wigle;
+  bool   wdgw;
+  bool   wardrift;
+};
+
+const char* UPLOAD_STATE_PATH = "/logs/.upload_state.cfg";
+
+bool readUploadLedger(std::vector<UploadLedgerEntry>& out) {
+  if (!sdOk || !SD.exists(UPLOAD_STATE_PATH)) return false;
+  File f = SD.open(UPLOAD_STATE_PATH, FILE_READ);
+  if (!f) return false;
+  while (f.available()) {
+    String line = f.readStringUntil('\n');
+    line.trim();
+    if (line.length() == 0) continue;
+    int p1 = line.indexOf('|'); if (p1 < 0) continue;
+    int p2 = line.indexOf('|', p1 + 1); if (p2 < 0) continue;
+    int p3 = line.indexOf('|', p2 + 1); if (p3 < 0) continue;
+    UploadLedgerEntry e;
+    e.filename = line.substring(0, p1);
+    e.wigle    = line.substring(p1 + 1, p2) == "1";
+    e.wdgw     = line.substring(p2 + 1, p3) == "1";
+    e.wardrift = line.substring(p3 + 1) == "1";
+    out.push_back(e);
+  }
+  f.close();
+  return true;
+}
+
+bool writeUploadLedger(const std::vector<UploadLedgerEntry>& entries) {
+  if (!sdOk) return false;
+  if (SD.exists(UPLOAD_STATE_PATH)) SD.remove(UPLOAD_STATE_PATH);
+  if (entries.empty()) return true;
+  File f = SD.open(UPLOAD_STATE_PATH, FILE_WRITE);
+  if (!f) {
+    // Same SD-bus-recovery rationale as the gzip helpers above: a wedged bus
+    // after a large batch's heavy I/O can make this write fail even though
+    // the card is otherwise fine. Without this retry, the just-succeeded
+    // upload this call is recording would silently lose its ledger entry,
+    // making the file look never-uploaded to that service on the next boot
+    // (and get needlessly re-sent).
+    Serial.println("[UPLOADSTATE] Failed to open ledger for write -- attempting SD recovery");
+    if (sdTryRecover()) f = SD.open(UPLOAD_STATE_PATH, FILE_WRITE);
+  }
+  if (!f) { Serial.println("[UPLOADSTATE] Failed to open ledger for write"); return false; }
+  for (const auto& e : entries) {
+    f.print(e.filename); f.print('|');
+    f.print(e.wigle ? '1' : '0'); f.print('|');
+    f.print(e.wdgw ? '1' : '0'); f.print('|');
+    f.println(e.wardrift ? '1' : '0');
+  }
+  f.flush(); f.close();
+  return true;
+}
+
+}  // namespace
+
+static FileUploadState loadUploadState(const String& filename) {
+  FileUploadState st;
+  st.wigleDone    = cfg.wigleBasicToken.length() < 8;
+  st.wdgwDone     = cfg.wdgwarsApiKey.length()   < 8;
+  st.wardriftDone = cfg.wardriftApiKey.length()  < 8;
+
+  std::vector<UploadLedgerEntry> entries;
+  if (!readUploadLedger(entries)) return st;
+  for (const auto& e : entries) {
+    if (e.filename != filename) continue;
+    if (e.wigle)    st.wigleDone    = true;
+    if (e.wdgw)     st.wdgwDone     = true;
+    if (e.wardrift) st.wardriftDone = true;
+    break;
+  }
+  return st;
+}
+
+static void markServiceDone(const String& filename, UploadService svc) {
+  std::vector<UploadLedgerEntry> entries;
+  readUploadLedger(entries);
+  bool found = false;
+  for (auto& e : entries) {
+    if (e.filename != filename) continue;
+    found = true;
+    if (svc == UploadService::Wigle)    e.wigle    = true;
+    if (svc == UploadService::Wdgw)     e.wdgw     = true;
+    if (svc == UploadService::Wardrift) e.wardrift = true;
+    break;
+  }
+  if (!found) {
+    UploadLedgerEntry e;
+    e.filename = filename;
+    e.wigle    = (svc == UploadService::Wigle);
+    e.wdgw     = (svc == UploadService::Wdgw);
+    e.wardrift = (svc == UploadService::Wardrift);
+    entries.push_back(e);
+  }
+  writeUploadLedger(entries);
+}
+
+static void clearUploadState(const String& filename) {
+  std::vector<UploadLedgerEntry> entries;
+  if (!readUploadLedger(entries)) return;
+  for (size_t i = 0; i < entries.size(); i++) {
+    if (entries[i].filename == filename) {
+      entries.erase(entries.begin() + i);
+      writeUploadLedger(entries);
+      return;
+    }
+  }
+}
+
+static bool allConfiguredServicesDone(const FileUploadState& st) {
+  return st.wigleDone && st.wdgwDone && st.wardriftDone;
+}
+
+static void pruneUploadState() {
+  std::vector<UploadLedgerEntry> entries;
+  if (!readUploadLedger(entries)) return;
+  std::vector<UploadLedgerEntry> kept;
+  kept.reserve(entries.size());
+  for (const auto& e : entries) {
+    if (SD.exists(String("/logs/") + e.filename)) kept.push_back(e);
+  }
+  if (kept.size() != entries.size()) writeUploadLedger(kept);
+}
+
+// Scratch directory for gzip-compressed uploads.
+static const char* GZ_SCRATCH_DIR = "/logs/.gzscratch";
+static void ensureGzScratchDir() {
+  if (!SD.exists(GZ_SCRATCH_DIR)) SD.mkdir(GZ_SCRATCH_DIR);
+}
+static String gzScratchPathFor(const String& basename) {
+  return String(GZ_SCRATCH_DIR) + "/" + basename + ".gz";
+}
 
 // ---- WDGoWars API key test — GET /api/me ----
 static bool wdgwarsTestKey() {
@@ -1100,7 +1826,21 @@ static bool wdgwarsTestKey() {
 
   WiFiClientSecure client;
   client.setInsecure(); client.setTimeout(15000);
-  if (!client.connect(WDGWARS_HOST, WDGWARS_PORT)) { uploadLastResult = "TLS connect fail"; return false; }
+  // Retry TLS connect -- transient esp-aes/DMA-descriptor allocation
+  // failures (logged as "esp-aes: Failed to allocate memory") can make a
+  // single connect() attempt fail even though overall free heap looks
+  // fine; the AES driver needs a small allocation from the separate
+  // MALLOC_CAP_DMA pool, which a short retry gives a chance to free up.
+  bool wdgConnected = false;
+  for (int attempt = 1; attempt <= 3; attempt++) {
+    if (client.connect(WDGWARS_HOST, WDGWARS_PORT)) { wdgConnected = true; break; }
+    char errBuf[100];
+    int sslErr = client.lastError(errBuf, sizeof(errBuf));
+    Serial.printf("[WDGWars] Test key TLS connect failed (attempt %d/3): error %d: %s\n", attempt, sslErr, errBuf);
+    logDmaHeap("WDGWars test key connect fail");
+    client.stop(); delay(500); yield();
+  }
+  if (!wdgConnected) { uploadLastResult = "TLS connect fail"; return false; }
 
   client.print("GET /api/me HTTP/1.0\r\n");
   client.print(String("Host: ") + WDGWARS_HOST + "\r\n");
@@ -1139,7 +1879,8 @@ static bool wdgwarsTestKey() {
   return false;
 }
 
-// ---- WDGoWars single-file upload — POST /api/upload-csv ----
+// ---- WDGoWars single-file upload — POST /api/v2/upload-csv (async,
+// job-queued variant -- expects a 202 + job_id response below) ----
 static bool uploadFileToWdgwars(const String& path) {
   if (WiFi.status() != WL_CONNECTED) return false;
   if (cfg.wdgwarsApiKey.length() < 8) return false;
@@ -1183,10 +1924,15 @@ static bool uploadFileToWdgwars(const String& path) {
   }
   if (!connected) { uploadLastResult = "WDGW: TLS connect fail"; Serial.println("[WDGWars] TLS connect failed after 3 attempts"); f.close(); return false; }
 
+  // A `.gz`-suffixed path means this is a scratch file already
+  // gzip-compressed above -- signal that with the standard Content-Encoding
+  // header (the multipart part's own Content-Type stays text/csv).
+  bool isGzip = path.endsWith(".gz");
   client.print("POST /api/v2/upload-csv HTTP/1.0\r\n");
   client.print(String("Host: ")+WDGWARS_HOST+"\r\n");
   client.print(String("X-API-Key: ")+cfg.wdgwarsApiKey+"\r\n");
   client.print(String("Content-Type: multipart/form-data; boundary=")+boundary+"\r\n");
+  if (isGzip) client.print("Content-Encoding: gzip\r\n");
   client.print(String("Content-Length: ")+String(contentLen)+"\r\nConnection: close\r\n\r\n");
   client.print(pre);
   uint32_t fileSent = 0; bool wErr = false;
@@ -1229,21 +1975,37 @@ static bool uploadFileToWdgwars(const String& path) {
   }
   client.stop();
   Serial.printf("[WDGWars] HTTP %d  body: %s\n", code, body.substring(0,100).c_str());
-  // V2 API: HTTP 202 Accepted — file received and queued for processing.
-  // Report success immediately instead of blocking here for up to 45 s;
-  // the job result is checked later in the background (see
-  // wdgwarsServicePendingJobs() / wdgwarsDrainPendingJobs() below).
+  // V2 API: HTTP 202 Accepted — file received and queued for import. This
+  // is the upload's own success result; WDGoWars has no working API to
+  // check the later import outcome (GET /api/v2/upload-job/<id> doesn't
+  // accept API-key auth at all), so the job_id is just logged for manual
+  // lookup rather than tracked for a background check that could never
+  // resolve.
   if (code == 202) {
     int jobId = 0;
     int ji = body.indexOf("\"job_id\":");
     if (ji >= 0) jobId = body.substring(ji + 9).toInt();
-    if (jobId <= 0) { uploadLastResult = "WDGW: no job_id"; return false; }
-
-    uint32_t nowMs = millis();
-    wdgwarsPendingJobs.push_back({ jobId, filename, nowMs, nowMs });
-    uploadLastResult = "WDGW: queued (job " + String(jobId) + ")";
-    Serial.printf("[WDGWars] Job %d submitted for %s — result will be checked in background\n",
-                  jobId, filename.c_str());
+    uploadLastResult = (jobId > 0) ? ("Accepted (job " + String(jobId) + ")") : "Accepted";
+    Serial.printf("[WDGWars] Accepted for import (job_id=%d)\n", jobId);
+    return true;
+  }
+  // WDGoWars's genuine duplicate signal is HTTP 409 with "error":"duplicate_upload"
+  // in the body -- it means this exact file (same byte-for-byte content) was
+  // already uploaded previously. Treat it as a successful/already-synced
+  // outcome so markServiceDone() still runs for WDGoWars; otherwise this file
+  // is retried on every subsequent boot forever. (Not the same signal shape as
+  // Wardrift's duplicate marker -- that's HTTP 200 with "duplicate":true.)
+  if (code == 409 && body.indexOf("\"duplicate_upload\"") >= 0) {
+    String when = "";
+    int dIdx = body.indexOf("\"duplicate_at\":");
+    if (dIdx >= 0) {
+      int q1 = body.indexOf('"', dIdx + 16);
+      int q2 = (q1 >= 0) ? body.indexOf('"', q1 + 1) : -1;
+      if (q1 >= 0 && q2 > q1) when = body.substring(q1 + 1, q2);
+    }
+    uploadLastResult = when.length() ? ("Already uploaded (" + when + ")") : "Already uploaded (duplicate)";
+    Serial.printf("[WDGWars] Duplicate upload -- already synced%s%s\n",
+                  when.length() ? ": " : "", when.c_str());
     return true;
   }
   uploadLastResult = "WDGW fail (" + String(code) + ")";
@@ -1251,110 +2013,216 @@ static bool uploadFileToWdgwars(const String& path) {
   return false;
 }
 
-// ---- WDGoWars background job status check ----
-// Does the actual work of checking a single pending job: one short-lived
-// HTTPS GET, no retries. Removes the job from the queue once it resolves
-// (done/failed) or once it has been pending longer than
-// WDGWARS_JOB_MAX_AGE_MS. Returns true if it made a network attempt (or
-// gave up on an aged-out job), so callers can pace successive checks.
-static bool wdgwarsCheckOnePendingJob() {
-  if (wdgwarsPendingJobs.empty()) return false;
-  if (WiFi.status() != WL_CONNECTED) return false;
+// ---- Wardrift API key test — POSTs a minimal, 0-data-row CSV ----
+// No dedicated key-check endpoint exists, so this doubles as a safe live
+// test. Per the Wardrift API docs, "a CSV file with no supported
+// observations fails" -- so a valid key with this empty payload is expected
+// to come back as either 200 (accepted, 0 rows) or 400 (rejected for having
+// no observations, which only happens after auth succeeds). An invalid key
+// 401s/403s before the body is ever parsed.
+static bool wardriftTestKey() {
+  uploadLastResult = "";
+  if (WiFi.status() != WL_CONNECTED) { uploadLastResult = "No STA WiFi"; return false; }
+  if (cfg.wardriftApiKey.length() < 8) { uploadLastResult = "No API key set"; return false; }
 
-  uint32_t nowMs = millis();
+  String body =
+    String("WigleWifi-1.6,appRelease=") + FIRMWARE_VERSION +
+    ",model=Piglet-Test,release=1,device=Piglet-Test,display=SSD1306-128x64,"
+    "board=Piglet-Test,brand=Piglet,star=Sol,body=3,subBody=0\r\n"
+    "MAC,SSID,AuthMode,FirstSeen,Channel,Frequency,RSSI,CurrentLatitude,"
+    "CurrentLongitude,AltitudeMeters,AccuracyMeters,RCOIs,MfgrId,Type\r\n";
 
-  int idx = -1;
-  for (size_t i = 0; i < wdgwarsPendingJobs.size(); i++) {
-    if (nowMs - wdgwarsPendingJobs[i].lastCheckMs >= WDGWARS_JOB_CHECK_INTERVAL_MS) {
-      idx = (int)i;
-      break;
-    }
+  WiFiClientSecure client;
+  client.setInsecure(); client.setTimeout(15000);
+  // Retry TLS connect -- see the matching comment in wdgwarsTestKey() for
+  // why a single connect() attempt here can fail transiently.
+  bool wrConnected = false;
+  for (int attempt = 1; attempt <= 3; attempt++) {
+    if (client.connect(WARDRIFT_HOST, WARDRIFT_PORT)) { wrConnected = true; break; }
+    char errBuf[100];
+    int sslErr = client.lastError(errBuf, sizeof(errBuf));
+    Serial.printf("[Wardrift] Test key TLS connect failed (attempt %d/3): error %d: %s\n", attempt, sslErr, errBuf);
+    logDmaHeap("Wardrift test key connect fail");
+    client.stop(); delay(500); yield();
   }
-  if (idx < 0) return false;
+  if (!wrConnected) { uploadLastResult = "TLS connect fail"; return false; }
 
-  WdgwarsPendingJob job = wdgwarsPendingJobs[idx];
+  client.print("POST /v1/ingest/signals HTTP/1.0\r\n");
+  client.print(String("Host: ") + WARDRIFT_HOST + "\r\n");
+  client.print(String("X-API-Key: ") + cfg.wardriftApiKey + "\r\n");
+  client.print("Content-Type: text/csv\r\n");
+  client.print("X-File-Name: test.wiglecsv\r\n");
+  client.print(String("Content-Length: ") + String(body.length()) + "\r\n");
+  client.print("Connection: close\r\n\r\n");
+  client.print(body);
 
-  if (nowMs - job.queuedAtMs > WDGWARS_JOB_MAX_AGE_MS) {
-    Serial.printf("[WDGWars] Job %d (%s): giving up after %lus with no result\n",
-                  job.jobId, job.filename.c_str(),
-                  (unsigned long)(WDGWARS_JOB_MAX_AGE_MS / 1000));
-    wdgwarsPendingJobs.erase(wdgwarsPendingJobs.begin() + idx);
+  uint32_t ws = millis();
+  while (!client.available() && client.connected() && (millis()-ws)<15000) { delay(10); yield(); }
+
+  String status = client.readStringUntil('\n'); status.trim();
+  int code = 0;
+  if (status.startsWith("HTTP/")) {
+    int s1 = status.indexOf(' ');
+    if (s1>0) { int s2=status.indexOf(' ',s1+1); if(s2>s1) code=status.substring(s1+1,s2).toInt(); }
+  }
+
+  String respBody = "";
+  bool inBody = false;
+  while (client.connected() || client.available()) {
+    String line = client.readStringUntil('\n'); line.trim();
+    if (!inBody) { if (line.length()==0) inBody=true; }
+    else { respBody+=line; if(respBody.length()>512) break; }
+  }
+  client.stop();
+
+  Serial.printf("[Wardrift] /v1/ingest/signals (test) HTTP %d  body: %s\n", code, respBody.substring(0,160).c_str());
+
+  if (code == 200) { uploadLastResult = "API key valid (200)"; return true; }
+  // A 400 here means the server parsed far enough to reject the payload for
+  // having no supported observations -- which only happens once auth passes.
+  if (code == 400) { uploadLastResult = "API key valid (400 -- empty test payload rejected, as expected)"; return true; }
+  if (code==401||code==403) { uploadLastResult="API key invalid ("+String(code)+")"; }
+  else if (code==0) { uploadLastResult="No response from server"; }
+  else { uploadLastResult="Test inconclusive ("+String(code)+")"; }
+  return false;
+}
+
+// ---- Wardrift single-file upload — POST /v1/ingest/signals ----
+// Auth: X-API-Key header. The CSV file is uploaded as-is (raw body,
+// Content-Type: text/csv, plus an X-File-Name header) -- no multipart
+// wrapper and no per-row parsing needed. This endpoint caps
+// uploaded/decompressed files at 10 MiB (10,485,760 bytes); a duplicate
+// file comes back as HTTP 200 with "duplicate":true in the body, not a
+// 409 -- a 409 here means a real idempotency/sequence conflict and must
+// NOT be treated as success.
+static bool uploadFileToWardrift(const String& path) {
+  if (WiFi.status() != WL_CONNECTED) { uploadLastResult = "No STA WiFi"; return false; }
+  if (cfg.wardriftApiKey.length() < 8) { uploadLastResult = "No API key set"; return false; }
+  digitalWrite(PINS.tft_cs, HIGH);
+  if (!SD.exists(path)) {
+    Serial.println("[Wardrift] File does not exist -- attempting SD recovery");
+    if (!sdTryRecover() || !SD.exists(path)) {
+      Serial.println("[Wardrift] File does not exist");
+      uploadLastResult = "File missing";
+      return false;
+    }
+    Serial.println("[Wardrift] SD recovered -- file found");
+  }
+
+  File f = SD.open(path, FILE_READ);
+  if (!f) {
+    Serial.println("[Wardrift] Failed to open file -- attempting SD recovery");
+    if (sdTryRecover()) f = SD.open(path, FILE_READ);
+  }
+  if (!f) { Serial.println("[Wardrift] Failed to open file"); uploadLastResult = "Open fail"; return false; }
+
+  String filename = pathBasename(path);
+  uint32_t fileSize = f.size();
+  Serial.printf("[Wardrift] File size: %.2f MB (%u bytes)\n", fileSize / (1024.0 * 1024.0), (unsigned)fileSize);
+
+  // Wardrift caps this endpoint's uploaded/decompressed file size at 10 MiB
+  // (10,485,760 bytes). Fail fast with a clear reason instead of wasting a
+  // TLS round-trip on a guaranteed 413 -- other services (WiGLE/WDGoWars)
+  // have higher limits and can still take this file.
+  static const uint32_t WARDRIFT_MAX_FILE_BYTES = 10485760UL;
+  if (fileSize > WARDRIFT_MAX_FILE_BYTES) {
+    f.close();
+    uploadLastResult = "File too large for Wardrift (>10 MiB)";
+    Serial.printf("[Wardrift] File exceeds 10 MiB limit (%u bytes) -- skipping\n", (unsigned)fileSize);
+    return false;
+  }
+
+  WiFiClientSecure client;
+  client.setInsecure(); client.setTimeout(25000);
+  bool connected = false;
+  for (int att=1; att<=3; att++) {
+    Serial.printf("[Wardrift] Free heap before connect (attempt %d/3): %u bytes\n",
+                  att, (unsigned)ESP.getFreeHeap());
+    if (client.connect(WARDRIFT_HOST, WARDRIFT_PORT)) { connected=true; break; }
+    Serial.printf("[Wardrift] TLS connect failed (attempt %d/3)\n", att);
+    client.stop(); delay(500); yield();
+  }
+  if (!connected) { uploadLastResult = "TLS connect fail"; Serial.println("[Wardrift] TLS connect failed after 3 attempts"); f.close(); return false; }
+
+  // A `.gz`-suffixed path means this is a scratch file already
+  // gzip-compressed above -- signal that with the standard Content-Encoding
+  // header, same rationale as uploadFileToWdgwars() above.
+  bool isGzip = path.endsWith(".gz");
+  client.print("POST /v1/ingest/signals HTTP/1.0\r\n");
+  client.print(String("Host: ")+WARDRIFT_HOST+"\r\n");
+  client.print(String("X-API-Key: ")+cfg.wardriftApiKey+"\r\n");
+  client.print("Content-Type: text/csv\r\n");
+  if (isGzip) client.print("Content-Encoding: gzip\r\n");
+  client.print(String("X-File-Name: ")+filename+"\r\n");
+  client.print(String("Content-Length: ")+String(fileSize)+"\r\nConnection: close\r\n\r\n");
+
+  // Stream the raw file bytes directly as the body -- no multipart wrapper.
+  uint32_t fileSent = 0; bool wErr = false;
+  uint8_t buf[512];
+  while (!wErr) {
+    int n = f.read(buf, sizeof(buf)); if (n <= 0) break;
+    int off = 0;
+    while (off < n) { int w = client.write(buf+off, n-off); if (w<=0){wErr=true;break;} off+=w; fileSent+=w; }
+    yield();
+  }
+  f.close();
+  client.flush();
+  Serial.printf("[Wardrift] ContentLen=%u sent=%u (%s)\n", fileSize, fileSent,
+                (fileSent==fileSize)?"MATCH":"*** MISMATCH ***");
+  if (wErr || fileSent != fileSize) {
+    uploadLastResult = "Write error (body short)"; client.stop();
+    Serial.println("[Wardrift] Body write incomplete — aborting");
+    return false;
+  }
+
+  uint32_t ws = millis();
+  while (!client.available() && client.connected() && (millis()-ws)<60000) { delay(100); yield(); }
+  uint32_t elapsed = millis()-ws;
+  if (!client.available()) {
+    bool cc = !client.connected();
+    uploadLastResult = cc ? "Conn closed ("+String(elapsed)+"ms)" : "Timeout (60s)";
+    Serial.printf("[Wardrift] No data after %lums (%s)\n", (unsigned long)elapsed, cc?"conn closed":"timeout");
+    client.stop(); return false;
+  }
+
+  String status = client.readStringUntil('\n'); status.trim();
+  int code = 0;
+  if (status.startsWith("HTTP/")) {
+    int s1=status.indexOf(' '); if(s1>0){int s2=status.indexOf(' ',s1+1);if(s2>s1) code=status.substring(s1+1,s2).toInt();}
+  }
+  String body=""; bool inBody=false;
+  while (client.connected()||client.available()) {
+    String line=client.readStringUntil('\n'); line.trim();
+    if (!inBody){if(line.length()==0) inBody=true;} else{body+=line;if(body.length()>512) break;}
+  }
+  client.stop();
+  Serial.printf("[Wardrift] HTTP %d  body: %s\n", code, body.substring(0,160).c_str());
+
+  if (code == 200) {
+    // Synchronous responses use "item_count" (not "accepted_signals", which
+    // only appears in the async queued-upload /v1/wardrive/logs response).
+    bool isDuplicate = body.indexOf("\"duplicate\":true") >= 0;
+    int icIdx = body.indexOf("\"item_count\":");
+    String countStr = "";
+    if (icIdx >= 0) {
+      int start = icIdx + 13, end = start;
+      while (end < (int)body.length() && isDigit(body[end])) end++;
+      countStr = body.substring(start, end);
+    }
+    if (isDuplicate) {
+      uploadLastResult = "Already uploaded (duplicate)";
+    } else {
+      uploadLastResult = countStr.length() ? "Uploaded OK (" + countStr + " signals)" : "Uploaded OK (200)";
+    }
     return true;
   }
 
-  wdgwarsPendingJobs[idx].lastCheckMs = nowMs;
-
-  WiFiClientSecure pc;
-  pc.setInsecure();
-  pc.setTimeout(8000);
-  if (!pc.connect(WDGWARS_HOST, WDGWARS_PORT)) return true;
-
-  String jobPath = String("/api/v2/upload-job/") + String(job.jobId);
-  pc.print("GET " + jobPath + " HTTP/1.0\r\n");
-  pc.print(String("Host: ") + WDGWARS_HOST + "\r\n");
-  pc.print(String("X-API-Key: ") + cfg.wdgwarsApiKey + "\r\n");
-  pc.print("Connection: close\r\n\r\n");
-
-  uint32_t pw = millis();
-  while (!pc.available() && pc.connected() && (millis() - pw) < 6000) { delay(50); yield(); }
-  if (!pc.available()) { pc.stop(); return true; }
-
-  pc.readStringUntil('\n');  // skip HTTP status line
-  String pb = ""; bool pInBody = false;
-  while (pc.connected() || pc.available()) {
-    String ln = pc.readStringUntil('\n'); ln.trim();
-    if (!pInBody) { if (ln.length() == 0) pInBody = true; }
-    else { pb += ln; if (pb.length() > 512) break; }
-  }
-  pc.stop();
-
-  if (pb.indexOf("\"done\"") >= 0) {
-    int imp = 0;
-    int ii = pb.indexOf("\"imported\":");
-    if (ii >= 0) imp = pb.substring(ii + 11).toInt();
-    Serial.printf("[WDGWars] Job %d (%s) done — imported: %d\n",
-                  job.jobId, job.filename.c_str(), imp);
-    wdgwarsPendingJobs.erase(wdgwarsPendingJobs.begin() + idx);
-  } else if (pb.indexOf("\"failed\"") >= 0) {
-    Serial.printf("[WDGWars] Job %d (%s) FAILED server-side\n",
-                  job.jobId, job.filename.c_str());
-    wdgwarsPendingJobs.erase(wdgwarsPendingJobs.begin() + idx);
-  }
-  // else still "processing" — leave queued, checked again later
-
-  return true;
-}
-
-// Call periodically from loop(). Internally rate-limited so it never does
-// more than one short network round-trip per call.
-static void wdgwarsServicePendingJobs() {
-  static uint32_t lastRunMs = 0;
-  uint32_t nowMs = millis();
-  if (nowMs - lastRunMs < WDGWARS_JOB_CHECK_INTERVAL_MS) return;
-  lastRunMs = nowMs;
-  wdgwarsCheckOnePendingJob();
-}
-
-// Best-effort: keep checking pending jobs back-to-back for up to budgetMs.
-// Intended to be called right before intentionally dropping the STA
-// connection (e.g. entering mesh Core mode) so quick jobs still get
-// confirmed instead of being silently abandoned.
-static void wdgwarsDrainPendingJobs(uint32_t budgetMs) {
-  if (wdgwarsPendingJobs.empty()) return;
-
-  for (auto& j : wdgwarsPendingJobs) j.lastCheckMs = 0;
-
-  uint32_t start = millis();
-  while (!wdgwarsPendingJobs.empty() && (millis() - start) < budgetMs) {
-    if (!wdgwarsCheckOnePendingJob()) break;  // WiFi down or nothing due yet
-    delay(200);
-    yield();
-  }
-
-  if (!wdgwarsPendingJobs.empty()) {
-    Serial.printf("[WDGWars] %u job(s) still pending — will not be confirmed (STA disconnecting)\n",
-                  (unsigned)wdgwarsPendingJobs.size());
-  }
+  String msg = "";
+  int mIdx = body.indexOf("\"message\":");
+  if (mIdx >= 0) { int q1=body.indexOf('"',mIdx+11); int q2=(q1>=0)?body.indexOf('"',q1+1):-1; if(q1>=0&&q2>q1) msg=body.substring(q1+1,q2); }
+  uploadLastResult = msg.length() ? ("Upload failed (" + String(code) + "): " + msg) : ("Upload failed (" + String(code) + ")");
+  Serial.printf("[Wardrift] Upload FAILED HTTP %d: %s\n", code, body.c_str());
+  return false;
 }
 
 // ---- SD bus recovery ----
@@ -1367,7 +2235,18 @@ static void wdgwarsDrainPendingJobs(uint32_t budgetMs) {
 static uint32_t sdLastRecoverMs = 0;
 static bool sdTryRecover() {
   uint32_t now = millis();
-  if (now - sdLastRecoverMs < 4000) return false;
+  if (now - sdLastRecoverMs < 4000) {
+    // Silently returning false here used to be indistinguishable in the log
+    // from "recovery ran and failed" -- a caller chaining a second recovery
+    // attempt moments after a successful first one (e.g. gzipCompress*ToFile()
+    // retrying its own open-then-compress sequence) would see this as "recovery
+    // failed" and give up, even though the card was already healthy from that
+    // first recovery. Logging the skip makes that distinction visible instead
+    // of looking like an unexplained dead end.
+    Serial.printf("[SD] Recovery skipped (rate-limited, %lums since last attempt)\n",
+                  (unsigned long)(now - sdLastRecoverMs));
+    return false;
+  }
   sdLastRecoverMs = now;
 
   Serial.println("[SD] Attempting SD bus recovery (full re-init)...");
@@ -1405,7 +2284,134 @@ static bool csvHasDataRows(const String& path, uint32_t* outSize = nullptr) {
   return hasData;
 }
 
+// ---- No-GPS-fix guard ----
+// Returns true only if the file has at least one data row AND every one of
+// those rows has lat=lon=0.000000 -- "null island", the exact placeholder
+// appendWigleRow()-equivalent logging writes when GPS has never had a fix
+// this session. A file like this is either a bench/indoor test capture or a
+// session where GPS never locked, and is exactly the shape Wardrift's "no
+// supported signal rows" validator rejects (it treats 0,0 as no-fix, not a
+// real location) -- confirmed against real uploads where every row sent was
+// rejected this way. Scans only as far as the first non-zero coordinate
+// before stopping, so a large real-data file is cheap to clear.
+//
+// Relies on the row format this file's log writer uses: field 0 is the
+// unquoted MAC, field 1 is the double-quoted SSID (the only quoted field in
+// a WiGLE data row, per RFC4180), and everything after it --
+// AuthMode,FirstSeen,Channel,Frequency,RSSI,Lat,Lon,... -- is plain,
+// unquoted CSV. Lat/Lon are always formatted with exactly 6 decimal places
+// ("%.6f"), so a genuine no-fix row is always the literal string
+// "0.000000", not just numerically close to zero.
+static bool csvAllRowsZeroGps(const String& path) {
+  File f = SD.open(path, FILE_READ);
+  if (!f) return false;  // can't verify -- never delete on an unknown
+
+  for (int i = 0; i < 2; i++) {
+    if (!f.available()) { f.close(); return false; }  // no data rows -- csvHasDataRows() handles this
+    f.readStringUntil('\n');
+  }
+
+  bool sawAnyRow = false;
+  while (f.available()) {
+    String line = f.readStringUntil('\n');
+    line.trim();
+    if (line.length() == 0) continue;
+
+    int c1 = line.indexOf(',');
+    if (c1 < 0) continue;
+    int i = c1 + 1;
+    int n = line.length();
+    if (i >= n || line[i] != '"') continue;
+
+    i++;
+    while (i < n) {
+      if (line[i] == '"') {
+        if (i + 1 < n && line[i + 1] == '"') { i += 2; continue; }
+        i++;
+        break;
+      }
+      i++;
+    }
+    if (i >= n || line[i] != ',') continue;
+
+    String rest = line.substring(i + 1);
+    int pos = 0, field = 0;
+    String lat, lon;
+    while (field <= 6) {
+      int comma = rest.indexOf(',', pos);
+      String val = (comma < 0) ? rest.substring(pos) : rest.substring(pos, comma);
+      if (field == 5) lat = val;
+      if (field == 6) lon = val;
+      if (comma < 0) break;
+      pos = comma + 1;
+      field++;
+    }
+
+    sawAnyRow = true;
+    if (lat != "0.000000" || lon != "0.000000") {
+      f.close();
+      return false;
+    }
+  }
+  f.close();
+
+  return sawAnyRow;
+}
+
+// ---- Shared file collection for batch uploads ----
+// Enumerates /logs/*.csv (excluding the active log file), deleting
+// header-only files along the way. Returns the remaining eligible paths,
+// capped to maxFiles if positive.
+static std::vector<String> collectEligibleCsvs(int maxFiles) {
+  std::vector<String> all;
+  digitalWrite(PINS.tft_cs, HIGH);
+  File root = SD.open("/logs");
+  if (root) {
+    File f = root.openNextFile();
+    while (f) {
+      f.setBufferSize(64);
+      String name = normalizeSdPath("/logs", f.name());
+      // Explicitly skip dot-prefixed housekeeping entries (the .gzscratch
+      // scratch directory, the .upload_state.cfg ledger) -- redundant with
+      // the .csv suffix check below today, but makes the exclusion explicit
+      // and keeps it safe if either ever changes shape.
+      bool isHidden = isHiddenSdEntry(pathBasename(name));
+      bool isCsv = name.endsWith(".csv");
+      bool isCurrent = (currentCsvPath.length() && name == currentCsvPath);
+      f.close();
+      if (isCsv && !isHidden && !isCurrent) all.push_back(name);
+      f = root.openNextFile();
+    }
+    root.close();
+  }
+
+  std::vector<String> eligible;
+  eligible.reserve(all.size());
+  for (const String& p : all) {
+    uint32_t emptySz = 0;
+    if (!csvHasDataRows(p, &emptySz)) {
+      Serial.printf("[UPLOAD] Empty CSV (%u bytes), deleting: %s\n", (unsigned)emptySz, pathBasename(p).c_str());
+      if (!SD.remove(p)) Serial.printf("[UPLOAD] WARNING: SD.remove failed for %s -- file left in place\n", pathBasename(p).c_str());
+      clearUploadState(pathBasename(p));
+      continue;
+    }
+    if (csvAllRowsZeroGps(p)) {
+      Serial.printf("[UPLOAD] No GPS fix in any row -- deleting bench-test/no-lock capture: %s\n", pathBasename(p).c_str());
+      if (!SD.remove(p)) Serial.printf("[UPLOAD] WARNING: SD.remove failed for %s -- file left in place\n", pathBasename(p).c_str());
+      clearUploadState(pathBasename(p));
+      continue;
+    }
+    eligible.push_back(p);
+  }
+
+  if (maxFiles > 0 && (uint32_t)maxFiles < eligible.size()) eligible.resize((size_t)maxFiles);
+  return eligible;
+}
+
 // ---- WDGoWars-only batch upload (web UI button) ----
+// Uploads every file still pending for WDGoWars (gzip per file), then
+// moves any file that now has every *configured* service done -- not just
+// WDGoWars -- to /uploaded/.
 static uint32_t uploadAllCsvsToWdgwars() {
   if (!sdOk) { uploadLastResult="SD not OK"; return 0; }
   if (cfg.wdgwarsApiKey.length()<8) { uploadLastResult="No API key"; return 0; }
@@ -1415,43 +2421,101 @@ static uint32_t uploadAllCsvsToWdgwars() {
   uploadDoneFiles=0; uploadFailedFiles=0; uploadTotalFiles=0; uploadCurrentFile="";
   ledBlue();
 
-  digitalWrite(PINS.tft_cs, HIGH);
-  File root=SD.open("/logs");
-  if (root){File f=root.openNextFile();while(f){String name=normalizeSdPath("/logs",f.name());
-    if(name.endsWith(".csv")&&!(currentCsvPath.length()&&name==currentCsvPath)) uploadTotalFiles++;
-    f.close();f=root.openNextFile();}root.close();}
+  std::vector<String> paths = collectEligibleCsvs(-1);
+  uploadTotalFiles = (uint32_t)paths.size();
+  if (paths.empty()) { uploading=false; uploadTargetName=""; scanningEnabled=uploadPausedScanWasEnabled; uploadLastResult="No CSVs to upload"; ledOff(); return 0; }
 
-  if (uploadTotalFiles==0){uploading=false;uploadTargetName="";scanningEnabled=uploadPausedScanWasEnabled;uploadLastResult="No CSVs to upload";ledOff();return 0;}
-
-  std::vector<String> paths; paths.reserve(uploadTotalFiles+2);
-  root=SD.open("/logs");
-  if(root){File f=root.openNextFile();while(f){
-    String path=normalizeSdPath("/logs",f.name()); f.close();
-    if(path.endsWith(".csv")&&!(currentCsvPath.length()&&path==currentCsvPath)) paths.push_back(path);
-    f=root.openNextFile();}root.close();}
+  ensureGzScratchDir();
 
   uint32_t okCount=0;
   for(size_t i=0;i<paths.size();i++){
     uploadCurrentFile=paths[i];
     tftWigleUploadScreen(uploadDoneFiles,uploadTotalFiles,pathBasename(uploadCurrentFile));
-    Serial.printf("[UPLOAD] File %u/%u: %s (heap free: %u bytes)\n",
-                  (unsigned)(i + 1), (unsigned)paths.size(),
-                  pathBasename(paths[i]).c_str(), (unsigned)ESP.getFreeHeap());
-    { uint32_t emptySz = 0;
-      if(!csvHasDataRows(paths[i], &emptySz)){
-        Serial.printf("[UPLOAD] Empty CSV (%u bytes), deleting: %s\n", (unsigned)emptySz, pathBasename(paths[i]).c_str());
-        if (!SD.remove(paths[i])) Serial.printf("[UPLOAD] WARNING: SD.remove failed for %s -- file left in place\n", pathBasename(paths[i]).c_str());
-        uploadDoneFiles++;continue;
+
+    String basename = pathBasename(paths[i]);
+    FileUploadState st = loadUploadState(basename);
+    if (!st.wdgwDone) {
+      Serial.printf("[UPLOAD] File %u/%u: %s (heap free: %u bytes)\n",
+                    (unsigned)(i + 1), (unsigned)paths.size(), basename.c_str(), (unsigned)ESP.getFreeHeap());
+      bool ok;
+      if (cfg.gzipUploads) {
+        String scratch = gzScratchPathFor(basename);
+        ok = gzipCompressFileToFile(paths[i], scratch) && uploadFileToWdgwars(scratch);
+        SD.remove(scratch);
+      } else {
+        ok = uploadFileToWdgwars(paths[i]);
       }
+      if (ok) { markServiceDone(basename, UploadService::Wdgw); st.wdgwDone = true; }
+      else uploadFailedFiles++;
     }
-    bool ok=uploadFileToWdgwars(paths[i]);
-    if(ok){okCount++;moveToUploaded(paths[i]);}else{uploadFailedFiles++;}
+
+    if (allConfiguredServicesDone(st)) {
+      okCount++;
+      // See the matching comment in uploadAllPending()'s finalize loop --
+      // only clear the ledger once the move actually succeeds, so a
+      // transient SD hiccup can't make an already-uploaded file look unsent
+      // again on the next run.
+      if (moveToUploaded(paths[i])) clearUploadState(basename);
+      else Serial.printf("[UPLOAD] WARNING: moveToUploaded failed for %s -- file stays in /logs, ledger kept\n", basename.c_str());
+    }
     uploadDoneFiles++;
     tftWigleUploadScreen(uploadDoneFiles,uploadTotalFiles,pathBasename(uploadCurrentFile));
     if(i<paths.size()-1) delay(1500);
   }
   uploading=false; uploadTargetName=""; scanningEnabled=uploadPausedScanWasEnabled;
   uploadCurrentFile=""; uploadLastResult="WDGWars: "+String(okCount)+"/"+String(uploadTotalFiles);
+  ledOff(); forceStatusFullRedraw();
+  return okCount;
+}
+
+// ---- Wardrift-only batch upload (web UI button) ----
+// Same shape as uploadAllCsvsToWdgwars() above, for Wardrift.
+static uint32_t uploadAllCsvsToWardrift() {
+  if (!sdOk) { uploadLastResult="SD not OK"; return 0; }
+  if (cfg.wardriftApiKey.length()<8) { uploadLastResult="No token set"; return 0; }
+
+  uploadPausedScanWasEnabled=scanningEnabled; scanningEnabled=false;
+  uploading=true; uploadTargetName="Wardrift UL";
+  uploadDoneFiles=0; uploadFailedFiles=0; uploadTotalFiles=0; uploadCurrentFile="";
+  ledBlue();
+
+  std::vector<String> paths = collectEligibleCsvs(-1);
+  uploadTotalFiles = (uint32_t)paths.size();
+  if (paths.empty()) { uploading=false; uploadTargetName=""; scanningEnabled=uploadPausedScanWasEnabled; uploadLastResult="No CSVs to upload"; ledOff(); return 0; }
+
+  ensureGzScratchDir();
+
+  uint32_t okCount=0;
+  for(size_t i=0;i<paths.size();i++){
+    uploadCurrentFile=paths[i];
+    tftWigleUploadScreen(uploadDoneFiles,uploadTotalFiles,pathBasename(uploadCurrentFile));
+
+    String basename = pathBasename(paths[i]);
+    FileUploadState st = loadUploadState(basename);
+    if (!st.wardriftDone) {
+      Serial.printf("[UPLOAD] File %u/%u: %s (heap free: %u bytes)\n",
+                    (unsigned)(i + 1), (unsigned)paths.size(), basename.c_str(), (unsigned)ESP.getFreeHeap());
+      // Always sent uncompressed -- see the matching comment in
+      // uploadAllPending()'s Phase 3 for why (Wardrift doesn't honor
+      // Content-Encoding: gzip on this endpoint).
+      bool ok = uploadFileToWardrift(paths[i]);
+      if (ok) { markServiceDone(basename, UploadService::Wardrift); st.wardriftDone = true; }
+      else uploadFailedFiles++;
+    }
+
+    if (allConfiguredServicesDone(st)) {
+      okCount++;
+      // See the matching comment in uploadAllPending()'s finalize loop --
+      // only clear the ledger once the move actually succeeds.
+      if (moveToUploaded(paths[i])) clearUploadState(basename);
+      else Serial.printf("[UPLOAD] WARNING: moveToUploaded failed for %s -- file stays in /logs, ledger kept\n", basename.c_str());
+    }
+    uploadDoneFiles++;
+    tftWigleUploadScreen(uploadDoneFiles,uploadTotalFiles,pathBasename(uploadCurrentFile));
+    if(i<paths.size()-1) delay(1500);
+  }
+  uploading=false; uploadTargetName=""; scanningEnabled=uploadPausedScanWasEnabled;
+  uploadCurrentFile=""; uploadLastResult="Wardrift: "+String(okCount)+"/"+String(uploadTotalFiles);
   ledOff(); forceStatusFullRedraw();
   return okCount;
 }
@@ -1494,31 +2558,61 @@ static bool wigleTestToken() {
   if (WiFi.status() != WL_CONNECTED) { uploadLastResult = "No STA WiFi"; wigleTokenStatus = -1; return false; }
   if (cfg.wigleBasicToken.length() < 8) { uploadLastResult = "No token set"; wigleTokenStatus = -1; return false; }
 
-  const char* pathsToTry[] = { "/api/v2/profile", "/api/v2/stats/user", "/api/v2/user/profile" };
+  // WiGLE's documented "get user profile" endpoint -- confirmed live against
+  // api.wigle.net. This used to try 2 other paths first ("/api/v2/profile"
+  // and "/api/v2/user/profile"), both of which always 404 regardless of
+  // token validity -- they don't exist. That wasted up to 2 extra full TLS
+  // handshakes on guaranteed-dead endpoints before ever reaching this real
+  // one, and on this chip's narrow MALLOC_CAP_DMA heap pool, every
+  // additional back-to-back TLS session meaningfully raised the odds of the
+  // whole check failing with "esp-aes: Failed to allocate memory" well
+  // before a real pass/fail answer was ever reached. One correct endpoint
+  // means one TLS session instead of up to three.
+  static const char* WIGLE_PROFILE_PATH = "/api/v2/profile/user";
+
   WiFiClientSecure client;
   client.setInsecure();
   client.setTimeout(15000);
 
-  for (size_t i = 0; i < sizeof(pathsToTry)/sizeof(pathsToTry[0]); i++) {
-    if (!client.connect(WIGLE_HOST, WIGLE_PORT)) { uploadLastResult = "TLS connect fail"; wigleTokenStatus = -1; return false; }
-    String req = String("GET ") + pathsToTry[i] + " HTTP/1.1\r\nHost: " + WIGLE_HOST +
-                 "\r\nAuthorization: Basic " + cfg.wigleBasicToken + "\r\nConnection: close\r\n\r\n";
-    client.print(req);
-    String status = client.readStringUntil('\n'); status.trim();
-    while (client.connected()) { String line = client.readStringUntil('\n'); if (line == "\r" || line.length() == 0) break; }
-    client.stop();
-
-    int code = 0;
-    if (status.startsWith("HTTP/")) {
-      int sp1 = status.indexOf(' ');
-      if (sp1 > 0) { int sp2 = status.indexOf(' ', sp1 + 1); if (sp2 > sp1) code = status.substring(sp1 + 1, sp2).toInt(); }
-    }
-    wigleLastHttpCode = code;
-    if (code == 200) { wigleTokenStatus = 1; uploadLastResult = "Token valid (200)"; return true; }
-    if (code == 401 || code == 403) { wigleTokenStatus = -1; uploadLastResult = "Token invalid (" + String(code) + ")"; return false; }
+  // Retry TLS connect -- see the matching comment in wdgwarsTestKey() for
+  // why a single connect() attempt here can fail transiently.
+  bool wigleConnected = false;
+  for (int attempt = 1; attempt <= 3; attempt++) {
+    if (client.connect(WIGLE_HOST, WIGLE_PORT)) { wigleConnected = true; break; }
+    char errBuf[100];
+    int sslErr = client.lastError(errBuf, sizeof(errBuf));
+    Serial.printf("[WiGLE] Test token TLS connect failed (attempt %d/3): error %d: %s\n", attempt, sslErr, errBuf);
+    logDmaHeap("WiGLE test token connect fail");
+    client.stop(); delay(500); yield();
   }
+  if (!wigleConnected) {
+    // A connect failure is inconclusive, not evidence the token itself is
+    // bad -- report "unknown" rather than falsely flipping the Web UI's
+    // pill to "Invalid" over what's usually a transient memory/network hiccup.
+    uploadLastResult = "TLS connect fail";
+    wigleTokenStatus = 0;
+    return false;
+  }
+  String req = String("GET ") + WIGLE_PROFILE_PATH + " HTTP/1.1\r\nHost: " + WIGLE_HOST +
+               "\r\nAuthorization: Basic " + cfg.wigleBasicToken + "\r\nConnection: close\r\n\r\n";
+  client.print(req);
+  String status = client.readStringUntil('\n'); status.trim();
+  while (client.connected()) { String line = client.readStringUntil('\n'); if (line == "\r" || line.length() == 0) break; }
+  client.stop();
+
+  int code = 0;
+  if (status.startsWith("HTTP/")) {
+    int sp1 = status.indexOf(' ');
+    if (sp1 > 0) { int sp2 = status.indexOf(' ', sp1 + 1); if (sp2 > sp1) code = status.substring(sp1 + 1, sp2).toInt(); }
+  }
+  wigleLastHttpCode = code;
+  if (code == 200) { wigleTokenStatus = 1; uploadLastResult = "Token valid (200)"; return true; }
+  if (code == 401 || code == 403) { wigleTokenStatus = -1; uploadLastResult = "Token invalid (" + String(code) + ")"; return false; }
+
+  // Anything else (e.g. 429 rate-limited, 5xx) is inconclusive, not a
+  // definite invalid token.
   wigleTokenStatus = 0;
-  uploadLastResult = "Token test inconclusive (" + String(wigleLastHttpCode) + ")";
+  uploadLastResult = "Token test inconclusive (" + String(code) + ")";
   return false;
 }
 
@@ -1605,8 +2699,14 @@ static bool uploadFileToWigle(const String& path) {
   return false;
 }
 
-// uploadAllCsvsToWigle:
-static uint32_t uploadAllCsvsToWigle(int maxFiles = -1) {
+// ---- Combined batch upload (service-major, with per-file/per-service retry tracking) ----
+// Uploads every pending file to WiGLE first (as one merged, gzip-compressed
+// archive when more than one file is pending), then every file still
+// pending to WDGoWars (gzip per file), then every file still pending to
+// Wardrift (gzip per file). A file only moves to /uploaded/ once every
+// *configured* service has succeeded for it; a failure against one service
+// never blocks or re-triggers the others for that file.
+static uint32_t uploadAllPending(int maxFiles = -1) {
   if (!sdOk) { uploadLastResult = "SD not OK"; return 0; }
 
   uploadPausedScanWasEnabled = scanningEnabled;
@@ -1618,95 +2718,152 @@ static uint32_t uploadAllCsvsToWigle(int maxFiles = -1) {
   uploadCurrentFile = "";
   ledBlue();
 
-  digitalWrite(PINS.tft_cs, HIGH);
-  File root = SD.open("/logs");
-  if (root) {
-    File f = root.openNextFile();
-    while (f) {
-      String name = normalizeSdPath("/logs", f.name());
-      if (name.endsWith(".csv") && !(currentCsvPath.length() && name == currentCsvPath)) uploadTotalFiles++;
-      f.close(); f = root.openNextFile();
-    }
-    root.close();
-  }
-
-  if (uploadTotalFiles == 0) {
+  std::vector<String> paths = collectEligibleCsvs(maxFiles);
+  if (paths.empty()) {
     uploading = false; scanningEnabled = uploadPausedScanWasEnabled;
     uploadLastResult = "No CSVs to upload"; ledOff(); return 0;
   }
 
-  uint32_t filesToUpload = uploadTotalFiles;
-  if (maxFiles > 0 && (uint32_t)maxFiles < uploadTotalFiles) filesToUpload = (uint32_t)maxFiles;
+  ensureGzScratchDir();
 
-  std::vector<String> paths;
-  paths.reserve(filesToUpload + 4);
-  root = SD.open("/logs");
-  if (root) {
-    File f = root.openNextFile();
-    while (f) {
-      String path = normalizeSdPath("/logs", f.name());
-      bool isCsv = path.endsWith(".csv");
-      bool isCurrent = (currentCsvPath.length() && path == currentCsvPath);
-      f.close();
-      if (isCsv && !isCurrent) {
-        paths.push_back(path);
-        if (maxFiles > 0 && paths.size() >= filesToUpload) break;
-      }
-      f = root.openNextFile();
-    }
-    root.close();
+  std::vector<FileUploadState> states(paths.size());
+  for (size_t i = 0; i < paths.size(); i++) {
+    states[i] = loadUploadState(pathBasename(paths[i]));
   }
 
-  uint32_t okCount = 0;
+  // Progress (TFT/web UI) tracks individual upload ATTEMPTS across all three
+  // service phases, not "every configured service done for this file" -- a
+  // file can succeed WiGLE but still be mid-flight on WDGoWars/Wardrift, and
+  // the operator should see the bar/counter visibly tick forward on every
+  // attempt (success or fail), matching what the serial log shows, instead
+  // of sitting still until a file clears every service.
   for (size_t i = 0; i < paths.size(); i++) {
-    uploadCurrentFile = paths[i];
-    Serial.printf("[UPLOAD] File %u/%u: %s (heap free: %u bytes)\n",
-                  (unsigned)(i + 1), (unsigned)paths.size(),
-                  pathBasename(paths[i]).c_str(), (unsigned)ESP.getFreeHeap());
+    if (!states[i].wigleDone)    uploadTotalFiles++;
+    if (!states[i].wdgwDone)     uploadTotalFiles++;
+    if (!states[i].wardriftDone) uploadTotalFiles++;
+  }
+  auto touchFile = [&](size_t /*idx*/) { uploadDoneFiles++; };
 
-    // Skip and delete header-only files
-    {
-      uint32_t emptySz = 0;
-      if (!csvHasDataRows(paths[i], &emptySz)) {
-        Serial.printf("[UPLOAD] Empty CSV (%u bytes), deleting: %s\n", (unsigned)emptySz, pathBasename(paths[i]).c_str());
-        if (!SD.remove(paths[i])) {
-          Serial.printf("[UPLOAD] WARNING: SD.remove failed for %s -- file left in place\n", pathBasename(paths[i]).c_str());
+  // ---- Phase 1: WiGLE ----
+  if (cfg.wigleBasicToken.length() >= 8) {
+    std::vector<size_t> pendingIdx;
+    for (size_t i = 0; i < paths.size(); i++) if (!states[i].wigleDone) pendingIdx.push_back(i);
+
+    if (!pendingIdx.empty()) {
+      uploadTargetName = "WiGLE UL";
+      if (cfg.gzipUploads && pendingIdx.size() > 1) {
+        uploadCurrentFile = "(" + String(pendingIdx.size()) + " files)";
+        tftWigleUploadScreen(uploadDoneFiles, uploadTotalFiles, uploadCurrentFile);
+        std::vector<String> srcPaths;
+        for (size_t idx : pendingIdx) srcPaths.push_back(paths[idx]);
+        String scratch = gzScratchPathFor("wigle_batch");
+        bool ok = gzipCompressMergedFilesToFile(srcPaths, scratch) && uploadFileToWigle(scratch);
+        SD.remove(scratch);
+        if (ok) Serial.printf("[WiGLE] Merged archive OK -- %u file(s) marked done\n", (unsigned)pendingIdx.size());
+        else { Serial.printf("[WiGLE] Merged archive FAILED -- %u file(s) remain pending\n", (unsigned)pendingIdx.size()); uploadFailedFiles++; }
+        for (size_t idx : pendingIdx) {
+          if (ok) { markServiceDone(pathBasename(paths[idx]), UploadService::Wigle); states[idx].wigleDone = true; }
+          touchFile(idx);
         }
-        uploadDoneFiles++;
-        continue;
+      } else {
+        for (size_t n = 0; n < pendingIdx.size(); n++) {
+          size_t idx = pendingIdx[n];
+          uploadCurrentFile = paths[idx];
+          tftWigleUploadScreen(uploadDoneFiles, uploadTotalFiles, pathBasename(uploadCurrentFile));
+          bool ok;
+          if (cfg.gzipUploads) {
+            String scratch = gzScratchPathFor(pathBasename(paths[idx]));
+            ok = gzipCompressFileToFile(paths[idx], scratch) && uploadFileToWigle(scratch);
+            SD.remove(scratch);
+          } else {
+            ok = uploadFileToWigle(paths[idx]);
+          }
+          if (ok) { markServiceDone(pathBasename(paths[idx]), UploadService::Wigle); states[idx].wigleDone = true; }
+          else uploadFailedFiles++;
+          touchFile(idx);
+          if (n + 1 < pendingIdx.size()) delay(1500);
+        }
       }
     }
+  }
 
-    // Step 1: WDGoWars first (if configured)
-    bool wdgOk = false;
-    if (cfg.wdgwarsApiKey.length() >= 8) {
+  // ---- Phase 2: WDGoWars (per file) ----
+  if (cfg.wdgwarsApiKey.length() >= 8) {
+    for (size_t i = 0; i < paths.size(); i++) {
+      if (states[i].wdgwDone) continue;
       uploadTargetName = "WDGW UL";
-      tftWigleUploadScreen(uploadDoneFiles, uploadTotalFiles, pathBasename(paths[i]));
-      wdgOk = uploadFileToWdgwars(paths[i]);
-      if (!wdgOk) uploadFailedFiles++;
-      if (i < paths.size()-1 || cfg.wigleBasicToken.length() >= 8) delay(1500);
-    }
+      uploadCurrentFile = paths[i];
+      tftWigleUploadScreen(uploadDoneFiles, uploadTotalFiles, pathBasename(uploadCurrentFile));
+      Serial.printf("[WDGWars] %s (heap free: %u bytes)\n", pathBasename(paths[i]).c_str(), (unsigned)ESP.getFreeHeap());
 
-    // Step 2: WiGLE (if configured)
-    bool wigleOk = false;
-    if (cfg.wigleBasicToken.length() >= 8) {
-      uploadTargetName = "WiGLE UL";
-      tftWigleUploadScreen(uploadDoneFiles, uploadTotalFiles, pathBasename(paths[i]));
-      wigleOk = uploadFileToWigle(paths[i]);
-      if (!wigleOk) uploadFailedFiles++;
+      bool ok;
+      if (cfg.gzipUploads) {
+        String scratch = gzScratchPathFor(pathBasename(paths[i]));
+        ok = gzipCompressFileToFile(paths[i], scratch) && uploadFileToWdgwars(scratch);
+        SD.remove(scratch);
+      } else {
+        ok = uploadFileToWdgwars(paths[i]);
+      }
+      if (ok) { markServiceDone(pathBasename(paths[i]), UploadService::Wdgw); states[i].wdgwDone = true; }
+      else uploadFailedFiles++;
+      touchFile(i);
+      if (i + 1 < paths.size()) delay(1500);
     }
+  }
 
-    if (wigleOk || wdgOk) { okCount++; moveToUploaded(paths[i]); }
-    uploadDoneFiles++;
-    tftWigleUploadScreen(uploadDoneFiles, uploadTotalFiles, pathBasename(uploadCurrentFile));
-    if (i < paths.size()-1) delay(2000);
+  // ---- Phase 3: Wardrift (per file) ----
+  if (cfg.wardriftApiKey.length() >= 8) {
+    for (size_t i = 0; i < paths.size(); i++) {
+      if (states[i].wardriftDone) continue;
+      uploadTargetName = "Wardrift UL";
+      uploadCurrentFile = paths[i];
+      tftWigleUploadScreen(uploadDoneFiles, uploadTotalFiles, pathBasename(uploadCurrentFile));
+      Serial.printf("[Wardrift] %s (heap free: %u bytes)\n", pathBasename(paths[i]).c_str(), (unsigned)ESP.getFreeHeap());
+
+      // Always sent uncompressed -- Wardrift's /v1/ingest/signals endpoint
+      // does not honor Content-Encoding: gzip (confirmed in the field: every
+      // gzip-compressed upload came back HTTP 400 "file did not contain
+      // supported signal rows" -- it was trying to parse the raw gzip bytes
+      // as CSV text -- even though the identical file succeeded against
+      // WDGoWars, which does support gzip). Ignore cfg.gzipUploads here.
+      bool ok = uploadFileToWardrift(paths[i]);
+      if (ok) { markServiceDone(pathBasename(paths[i]), UploadService::Wardrift); states[i].wardriftDone = true; }
+      else uploadFailedFiles++;
+      touchFile(i);
+      if (i + 1 < paths.size()) delay(1500);
+    }
+  }
+
+  // ---- Finalize: move fully-done files to /uploaded/ ----
+  uint32_t okCount = 0;
+  for (size_t i = 0; i < paths.size(); i++) {
+    if (allConfiguredServicesDone(states[i])) {
+      okCount++;
+      // Only clear the ledger entry once the move actually succeeds. Every
+      // configured service already succeeded for this file at this point --
+      // clearing the ledger unconditionally here (even when moveToUploaded()
+      // itself failed, e.g. a transient SD hiccup) made that look identical
+      // to "never uploaded" on the next run, which re-sent it to every
+      // service all over again. Leaving the entry intact just retries the
+      // move next time, with no re-upload.
+      if (moveToUploaded(paths[i])) {
+        clearUploadState(pathBasename(paths[i]));
+      } else {
+        Serial.printf("[UPLOAD] WARNING: moveToUploaded failed for %s -- file stays in /logs, ledger kept so it won't be re-uploaded\n",
+                      pathBasename(paths[i]).c_str());
+      }
+    }
   }
 
   uploading = false;
   uploadTargetName = "";
   scanningEnabled = uploadPausedScanWasEnabled;
   uploadCurrentFile = "";
-  uploadLastResult = "Uploaded " + String(okCount) + "/" + String(uploadTotalFiles);
+  uploadDoneFiles = uploadTotalFiles;
+  // uploadTotalFiles is the attempts-based progress denominator above, not
+  // the distinct file count -- use paths.size() here so this summary reads
+  // naturally ("Uploaded 23/25" rather than counting every per-service try).
+  uploadLastResult = "Uploaded " + String(okCount) + "/" + String(paths.size());
   ledOff();
   forceStatusFullRedraw();
   return okCount;
@@ -1728,6 +2885,12 @@ static const char* pickSplashSlogan() {
 static void tftDrawCentered(int y, const char* txt, int textSize) {
   if (!txt) return;
   tft.setTextSize(textSize);
+  // Text wrap defaults to on in Adafruit_GFX -- a string wider than the
+  // panel (easy to hit on this 80px-wide portrait screen) would otherwise
+  // wrap onto the lines below instead of just running off the right edge,
+  // directly colliding with whatever text another fixed-Y tftDrawCentered()
+  // call already placed there.
+  tft.setTextWrap(false);
   int tw = tftTextWidth(txt, textSize);
   int x = (tft.width() - tw) / 2;
   if (x < 0) x = 0;
@@ -1875,6 +3038,49 @@ static const char* headingToDir8(float deg) {
 // Main status display (80x160 portrait)
 static void updateTFT(float speedValue) {
   int W = tft.width();
+
+  // ---- On-device firmware update flow -- full-screen takeover, same idiom
+  // as the OLED Piglet's drawPageStatus(). Entirely TFT/button driven: no
+  // browser needs to be open for any of this, which matters here since the
+  // download's TLS session is already fighting for a very narrow slice of
+  // DMA-capable heap -- Web UI polling traffic would otherwise compete for
+  // the same shared WiFi buffer pool at exactly the wrong moment.
+  if (fwDownloading || fwInstalling || fwDownloaded || fwUpdateAvailable) {
+    tft.fillScreen(BLACK);
+    tft.setTextColor(WHITE, BLACK);
+    tftDrawCentered(10, fwInstalling ? "Installing" : (fwDownloading ? "Updating" : "Update!"), 2);
+
+    int y = 40;
+    if (fwDownloading || fwInstalling) {
+      String stage = fwDownloadStage;
+      if (stage.length() > 13) stage = stage.substring(0, 13);
+      tftDrawCentered(y, stage.c_str(), 1);
+      y += 16;
+      if (fwDownloadTotalBytes > 0) {
+        float pct = (float)fwDownloadedBytes / (float)fwDownloadTotalBytes;
+        int barW = W - 16;
+        tft.drawRect(8, y, barW, 10, WHITE);
+        int fill = (int)((barW - 2) * pct);
+        if (fill > 0) tft.fillRect(9, y + 1, fill, 8, WHITE);
+        y += 16;
+        char pctBuf[8];
+        snprintf(pctBuf, sizeof(pctBuf), "%d%%", (int)(pct * 100));
+        tftDrawCentered(y, pctBuf, 1);
+      }
+    } else if (fwDownloaded) {
+      tftDrawCentered(y, "Download", 1); y += 12;
+      tftDrawCentered(y, "complete!", 1); y += 20;
+      tftDrawCentered(y, "Press button to", 1); y += 12;
+      tftDrawCentered(y, "restart & install", 1);
+    } else {  // fwUpdateAvailable
+      tftDrawCentered(y, fwAvailableVersion.c_str(), 1); y += 20;
+      tftDrawCentered(y, "Press button to", 1); y += 12;
+      tftDrawCentered(y, "download", 1);
+    }
+
+    uiFirstDraw = true;  // force a clean full redraw once this state clears
+    return;
+  }
 
   // Capture and clear the full-redraw flag first.
   // IMPORTANT: do NOT use uiFirstDraw as the repaint condition after this point —
@@ -2481,6 +3687,21 @@ static const uint32_t NODE_ADMIN_WIN_MS   = 500;   // ch-6 window after each sca
 // of a pairing are confirmed to be genuine Piglet devices.
 static const char*   PIGLET_MARKER     = "PIGLET1";
 static const uint8_t PIGLET_MARKER_LEN = 7;
+// Board-type byte (PigletBoardType, OtaProto.h) immediately follows the
+// marker text, letting a Core pick the right /Firmware/<Board>.ota.bin
+// image for a connected node -- every Piglet variant is ESP32-C5, so the
+// image's own chip_id can't disambiguate boards the way it could for a
+// mixed-silicon fleet. See coreOtaStart() below.
+static const uint8_t PIGLET_MARKER_TOTAL_LEN = PIGLET_MARKER_LEN + 1;
+#define PIGLET_THIS_BOARD_TYPE PIGLET_BOARD_TDONGLE
+// Fixed-width, null-padded copy of FIRMWARE_VERSION immediately follows the
+// board-type byte, letting a Core detect a connected Piglet/TDongleC5_Piglet
+// node running different firmware than itself (see the on-device "Update
+// Nodes through Core?" prompt in coreModeTick()/drawPageMeshNode()). A node
+// still on the shorter pre-version marker reports an empty version string --
+// treated as "unknown", never flagged as a mismatch.
+static const uint8_t PIGLET_VERSION_LEN = 8;
+static const uint8_t PIGLET_MARKER_TOTAL_LEN_V2 = PIGLET_MARKER_TOTAL_LEN + PIGLET_VERSION_LEN;
 
 // Deterministic transmit-slot width for Piglet-to-Piglet nodes. Each
 // confirmed-Piglet node gets an exclusive [slotIndex*SLOT_MS, +SLOT_MS) window
@@ -2575,6 +3796,12 @@ static uint8_t  nodeScanChOffset = 0;
 static bool     nodeScanAdminWin = false;
 static uint32_t nodeScanAdminMs  = 0;
 
+// Channel list the Wardrive Go phone app has explicitly narrowed scanning to (via
+// `-ch`/`ch`), refreshed each nodeDoScanTick() call. Empty unless the bridge is active
+// AND the app asked for fewer than every supported channel -- see wardriveGoChannelOverride().
+static uint8_t  wgOverrideChannels[48];
+static uint8_t  wgOverrideCount = 0;
+
 // Pending core-found event — set from ESP-Now callback, consumed in loop
 static volatile bool  jcmkCoreFoundPending    = false;
 static uint8_t        jcmkCoreMacPending[6]   = {0};
@@ -2630,6 +3857,11 @@ struct CoreNodeInfo {
   uint8_t  role;       // NodeRole (wifi/ble/both) resolved from config at join — OLED glyph
   bool     isPiglet;   // true = confirmed genuine Piglet node (via marker handshake)
   uint8_t  slotIndex;  // this node's transmit slot among other Piglet nodes (valid when isPiglet)
+  uint8_t  boardType;  // PigletBoardType (PIGLET_BOARD_UNKNOWN unless isPiglet) -- which
+                        // /Firmware/<Board>.ota.bin image this node can be pushed
+  char     version[9]; // node's reported FIRMWARE_VERSION, empty if unknown (pre-version node)
+  bool     updateDeclined;      // user let the on-device update prompt time out for this node
+  bool     autoUpdateAttempted; // headless-node auto-push already tried this session (no retry loop)
 };
 static bool         meshCoreActive  = false;
 static uint32_t     coreRecordsRx   = 0;
@@ -2640,12 +3872,24 @@ static uint32_t     coreLastHbMs    = 0;
 static uint32_t     coreHbCounter   = 0;
 static volatile bool corePigletUpgraded = false;  // set in RX callback; see coreModeTick
 static uint8_t      corePigletSlotCount = 0;  // active Piglet-confirmed node count; recomputed in coreReassignChannels()
+
+// Per-5GHz-channel yield tracking (see YieldSched.h), fed from every TEXT
+// record the Core receives regardless of which node reported it. Folded into
+// an EWMA every ~4s and used only to ORDER the channel list a Biscuit node is
+// given -- the channel SET/COUNT a node is assigned is unaffected, so this is
+// a no-op for real-JCMK/Piglet-to-Piglet nodes (which never see this list;
+// they keep the packed binary ADMIN message, unchanged).
+#define CORE_5G_COUNT 26  // JCMK_NUM_CHANNELS(40) - 14 2.4GHz entries
+static ChanStat  core5gStat[CORE_5G_COUNT];
+static uint16_t  core5gHits[CORE_5G_COUNT];
+static uint32_t  coreYieldLastMs = 0;
+static SchedCfg  coreSchedCfg;
 static const uint32_t CORE_HB_MS         = 5000;
 static const uint32_t CORE_NODE_TIMEOUT  = 90000;  // 90 s — generous for many-node ESP-Now collisions
 
 #define CORE_REQ_QUEUE  16
 #define CORE_TEXT_QUEUE 192  // sized for burst from 12 nodes x ~15 networks each
-struct CorReqSlot  { uint8_t mac[6]; bool isBiscuit; bool isPiglet; };
+struct CorReqSlot  { uint8_t mac[6]; bool isBiscuit; bool isPiglet; uint8_t boardType; char version[9]; };
 struct CorTextSlot { char    line[JCMK_TEXT_MAX + 1]; };
 static CorReqSlot         coreReqBuf[CORE_REQ_QUEUE];
 static volatile uint8_t   coreReqHead = 0, coreReqTail = 0;
@@ -2697,16 +3941,34 @@ static bool jcmkAddPeer(const uint8_t* mac) {
 // Biscuit Pro drops any packet < 212 bytes; JCMK Cores only check len >= 5
 // so full-size packets are backward-compatible with both coordinators.
 
+// Writes the marker + board-type byte + null-padded version string starting
+// at `text[0]` and returns the total marker length (PIGLET_MARKER_TOTAL_LEN_V2).
+// Shared by every marker-sending function below so the version encoding
+// stays in sync. Takes a raw char* (not jcmk_text_msg_t&) because the
+// Arduino .ino preprocessor auto-generates function prototypes near the top
+// of the file, before the jcmk_text_msg_t typedef is defined further down --
+// any top-level function taking that type directly fails to compile (same
+// issue noted on biscuitSetChannels() below).
+static uint16_t fillPigletMarker(char* text) {
+  memcpy(text, PIGLET_MARKER, PIGLET_MARKER_LEN);
+  text[PIGLET_MARKER_LEN] = (char)PIGLET_THIS_BOARD_TYPE;
+  size_t vlen = strlen(FIRMWARE_VERSION);
+  if (vlen > PIGLET_VERSION_LEN) vlen = PIGLET_VERSION_LEN;
+  memset(text + PIGLET_MARKER_TOTAL_LEN, 0, PIGLET_VERSION_LEN);
+  memcpy(text + PIGLET_MARKER_TOTAL_LEN, FIRMWARE_VERSION, vlen);
+  text[PIGLET_MARKER_TOTAL_LEN_V2] = '\0';
+  return PIGLET_MARKER_TOTAL_LEN_V2;
+}
+
 static void jcmkSendCoreRequest() {
   jcmk_text_msg_t msg = {};
   memcpy(msg.magic, JCMK_MAGIC, 4);
   msg.type    = JCMK_MSG_CORE_REQUEST;
   msg.counter = 0;
-  // Marker identifies this as a genuine Piglet node to a Piglet Core; real
-  // JCMK hardware and Biscuit Cores simply ignore this payload.
-  msg.len     = PIGLET_MARKER_LEN;
-  memcpy(msg.text, PIGLET_MARKER, PIGLET_MARKER_LEN);
-  msg.text[PIGLET_MARKER_LEN] = '\0';
+  // Marker + board-type byte + version identify this as a genuine Piglet
+  // node (which board, which firmware) to a Piglet Core; real JCMK hardware
+  // and Biscuit Cores simply ignore this payload.
+  msg.len = fillPigletMarker(msg.text);
   esp_now_send(JCMK_BCAST, (uint8_t*)&msg, sizeof(msg));
 }
 
@@ -2715,11 +3977,10 @@ static void jcmkSendHeartbeat() {
   memcpy(msg.magic, JCMK_MAGIC, 4);
   msg.type    = JCMK_MSG_HEARTBEAT;
   msg.counter = ++jcmkHbCounter;
-  // Carry the marker here too so a Core can learn isPiglet even if it first
-  // (re)discovers this node via a heartbeat rather than a fresh CORE_REQUEST.
-  msg.len     = PIGLET_MARKER_LEN;
-  memcpy(msg.text, PIGLET_MARKER, PIGLET_MARKER_LEN);
-  msg.text[PIGLET_MARKER_LEN] = '\0';
+  // Carry the marker here too so a Core can learn isPiglet/version even if
+  // it first (re)discovers this node via a heartbeat rather than a fresh
+  // CORE_REQUEST.
+  msg.len = fillPigletMarker(msg.text);
   // Unicast only for a confirmed Piglet-to-Piglet pairing, where we control
   // peer registration on both ends and gain real link-layer retry/ACK.
   // Broadcast for everything else (real JCMK hardware / Biscuit): field
@@ -2797,6 +4058,33 @@ static bool jcmkHasPigletMarker(const void* data, int len) {
   return memcmp(tm->text, PIGLET_MARKER, PIGLET_MARKER_LEN) == 0;
 }
 
+// Returns the sender's declared PigletBoardType if the marker AND the
+// board-type byte that follows it are both present, else PIGLET_BOARD_UNKNOWN
+// (a pre-v3.0 Piglet node that only sends the bare 7-byte marker, or
+// non-Piglet hardware -- jcmkHasPigletMarker() already gates isPiglet itself).
+static uint8_t jcmkGetPigletBoardType(const void* data, int len) {
+  if (len < (int)sizeof(jcmk_text_msg_t)) return PIGLET_BOARD_UNKNOWN;
+  const jcmk_text_msg_t* tm = (const jcmk_text_msg_t*)data;
+  if (tm->len < PIGLET_MARKER_TOTAL_LEN) return PIGLET_BOARD_UNKNOWN;
+  if (memcmp(tm->text, PIGLET_MARKER, PIGLET_MARKER_LEN) != 0) return PIGLET_BOARD_UNKNOWN;
+  return (uint8_t)tm->text[PIGLET_MARKER_LEN];
+}
+
+// Writes the sender's declared firmware version into `out` (size >= 9) if the
+// marker AND the version bytes that follow the board-type byte are both
+// present, else writes an empty string -- a pre-version Piglet node (or
+// non-Piglet hardware) simply reports "unknown", which never triggers the
+// on-device "Update Nodes through Core?" mismatch prompt.
+static void jcmkGetPigletVersion(const void* data, int len, char* out) {
+  out[0] = '\0';
+  if (len < (int)sizeof(jcmk_text_msg_t)) return;
+  const jcmk_text_msg_t* tm = (const jcmk_text_msg_t*)data;
+  if (tm->len < PIGLET_MARKER_TOTAL_LEN_V2) return;
+  if (memcmp(tm->text, PIGLET_MARKER, PIGLET_MARKER_LEN) != 0) return;
+  memcpy(out, tm->text + PIGLET_MARKER_TOTAL_LEN, PIGLET_VERSION_LEN);
+  out[PIGLET_VERSION_LEN] = '\0';
+}
+
 // True if a received CORE_REPLY indicates a Biscuit Core running in
 // unencrypted-reply mode (carries "encrypt=0" somewhere in its text field).
 static bool biscuitHasPlainReply(const void* data, int len) {
@@ -2853,6 +4141,142 @@ static void biscuitSetChannels(const void* data, int len) {
   nodeScanChOffset = 0;
 }
 
+// ================================================================
+//  Node-side OTA receiver (PIG_MSG_OTA_BEGIN / _DATA / _ACK)
+//  Ported from olosnoks/warhog's WarHogNode otaTick()/otaStart()/otaFinish().
+//  The recv callback (further down, jcmkOnRecv) only enqueues chunks; all
+//  flash writes, hashing and acks happen here from nodeOtaTick(), called
+//  every nodeModeTick(). Scanning is paused for the duration.
+// ================================================================
+#define NODE_OTA_QDEPTH 8
+struct NodeOtaSlot { uint8_t len; uint8_t data[PIG_OTA_CHUNK]; };
+static NodeOtaSlot        nodeOtaQ[NODE_OTA_QDEPTH];
+static volatile uint8_t   nodeOtaQHead = 0, nodeOtaQTail = 0;   // callback produces, loop consumes
+static volatile bool      nodeOtaActive       = false;
+static volatile uint8_t   nodeOtaSession      = 0;
+static volatile uint16_t  nodeOtaQNext        = 0;              // next seq the callback will accept
+static volatile bool      nodeOtaBeginPending = false;
+static volatile bool      nodeOtaReack        = false;          // stale/gap chunk seen -> re-send our ack
+static pig_ota_begin_t    nodeOtaBeginMsg;
+static uint16_t           nodeOtaWritten = 0, nodeOtaChunks = 0;
+static uint32_t           nodeOtaSize = 0, nodeOtaBytes = 0, nodeOtaLastRxMs = 0;
+static uint8_t            nodeOtaSha[32];
+static mbedtls_sha256_context nodeOtaShaCtx;
+static const uint32_t NODE_OTA_IDLE_ABORT_MS = 15000;  // no chunk for this long -> abandon
+
+static void nodeOtaAck(uint8_t status) {
+  pig_ota_ack_t a = {};
+  memcpy(a.magic, JCMK_MAGIC, 4);
+  a.type    = PIG_MSG_OTA_ACK;
+  a.session = nodeOtaSession;
+  a.next    = nodeOtaWritten;
+  a.status  = status;
+  esp_now_send(jcmkCoreMac, (uint8_t*)&a, sizeof(a));
+}
+
+static void nodeOtaFail(uint8_t status, const char* why) {
+  Serial.printf("[OTA] FAILED: %s\n", why);
+  Update.abort();
+  mbedtls_sha256_free(&nodeOtaShaCtx);
+  nodeOtaActive = false;
+  nodeOtaAck(status);
+}
+
+static void nodeOtaStart() {
+  nodeOtaBeginPending = false;
+  const pig_ota_begin_t& b = nodeOtaBeginMsg;
+  if (nodeOtaActive) {
+    // Core re-sent BEGIN because our READY was lost: just repeat it.
+    if (b.session == nodeOtaSession) { if (nodeOtaWritten == 0) nodeOtaAck(PIG_OTA_ST_READY); return; }
+    Update.abort();
+    mbedtls_sha256_free(&nodeOtaShaCtx);
+    nodeOtaActive = false;
+  }
+  nodeOtaSession = b.session;
+  nodeOtaWritten = 0;
+  uint32_t size = b.size;
+  if (size == 0 || ((size + PIG_OTA_CHUNK - 1) / PIG_OTA_CHUNK) != b.chunks) {
+    nodeOtaAck(PIG_OTA_ST_ERR_ARGS);
+    return;
+  }
+  // Stop any scan in flight and park on the home channel.
+  WiFi.scanDelete();
+  nodeScanActive   = false;
+  nodeScanAdminWin = false;
+  jcmkSetChannel(JCMK_ESPNOW_CH);
+
+  if (!Update.begin(size, U_FLASH)) {
+    Serial.printf("[OTA] Update.begin(%lu) failed: %s\n", (unsigned long)size, Update.errorString());
+    nodeOtaAck(PIG_OTA_ST_ERR_SPACE);
+    return;
+  }
+  mbedtls_sha256_init(&nodeOtaShaCtx);
+  mbedtls_sha256_starts(&nodeOtaShaCtx, 0);
+  memcpy(nodeOtaSha, b.sha256, 32);
+  nodeOtaChunks   = b.chunks;
+  nodeOtaSize     = size;
+  nodeOtaBytes    = 0;
+  nodeOtaQHead    = nodeOtaQTail = 0;
+  nodeOtaQNext    = 0;
+  nodeOtaReack    = false;
+  nodeOtaLastRxMs = millis();
+  nodeOtaActive   = true;
+  Serial.printf("[OTA] Start: %lu bytes, %u chunks\n", (unsigned long)size, (unsigned)b.chunks);
+  nodeOtaAck(PIG_OTA_ST_READY);
+}
+
+static void nodeOtaFinish() {
+  uint8_t h[32];
+  mbedtls_sha256_finish(&nodeOtaShaCtx, h);
+  mbedtls_sha256_free(&nodeOtaShaCtx);
+  if (nodeOtaBytes != nodeOtaSize) { nodeOtaFail(PIG_OTA_ST_ERR_ARGS, "size mismatch"); return; }
+  if (memcmp(h, nodeOtaSha, 32) != 0) {
+    Update.abort();
+    nodeOtaActive = false;
+    Serial.println("[OTA] FAILED: SHA-256 mismatch — update discarded");
+    nodeOtaAck(PIG_OTA_ST_ERR_SHA);
+    return;
+  }
+  if (!Update.end(true)) { nodeOtaFail(PIG_OTA_ST_ERR_WRITE, Update.errorString()); return; }
+  nodeOtaActive = false;
+  Serial.println("[OTA] Verified — rebooting into the new image");
+  for (uint8_t i = 0; i < 3; i++) { nodeOtaAck(PIG_OTA_ST_DONE); delay(30); }
+  delay(200);
+  ESP.restart();
+}
+
+// Called every nodeModeTick(). No-op unless a transfer is pending/active.
+static void nodeOtaTick() {
+  if (nodeOtaBeginPending) nodeOtaStart();
+  if (!nodeOtaActive) return;
+  uint32_t now = millis();
+  bool progressed = false;
+  while (nodeOtaQTail != nodeOtaQHead) {
+    NodeOtaSlot& sl = nodeOtaQ[nodeOtaQTail];
+    if (Update.write(sl.data, sl.len) != sl.len) { nodeOtaFail(PIG_OTA_ST_ERR_WRITE, "flash write"); return; }
+    mbedtls_sha256_update(&nodeOtaShaCtx, sl.data, sl.len);
+    nodeOtaBytes += sl.len;
+    nodeOtaWritten++;
+    nodeOtaQTail = (nodeOtaQTail + 1) % NODE_OTA_QDEPTH;
+    progressed = true;
+  }
+  if (progressed || nodeOtaReack) {
+    nodeOtaReack = false;
+    nodeOtaAck(PIG_OTA_ST_OK);
+  }
+  if (progressed) {
+    nodeOtaLastRxMs = now;
+    jcmkCoreLastSeenMs = now;   // we are talking to the Core: don't time out
+  }
+  if (nodeOtaWritten == nodeOtaChunks) { nodeOtaFinish(); return; }
+  if (now - nodeOtaLastRxMs > NODE_OTA_IDLE_ABORT_MS) {
+    Serial.println("[OTA] Timed out waiting for chunks — abandoning update");
+    Update.abort();
+    mbedtls_sha256_free(&nodeOtaShaCtx);
+    nodeOtaActive = false;      // scanning resumes; Core can retry
+  }
+}
+
 // ---- Core forward decls (used inside jcmkOnRecv callback) ----
 static void coreSendReply(const uint8_t* mac) {
   // Use full-size jcmk_text_msg_t (212 bytes) instead of jcmk_req_msg_t (5 bytes).
@@ -2862,12 +4286,33 @@ static void coreSendReply(const uint8_t* mac) {
   memcpy(msg.magic, JCMK_MAGIC, 4);
   msg.type    = JCMK_MSG_CORE_REPLY;
   msg.counter = 0;
-  // Marker tells a Piglet node that this Core is also a genuine Piglet, so it
-  // can safely switch to slot-scheduled transmit; ignored by third-party nodes.
-  msg.len     = PIGLET_MARKER_LEN;
-  memcpy(msg.text, PIGLET_MARKER, PIGLET_MARKER_LEN);
-  msg.text[PIGLET_MARKER_LEN] = '\0';
+  // Marker + board-type byte + version tell a Piglet node that this Core is
+  // also a genuine Piglet (and its firmware version), so it can safely
+  // switch to slot-scheduled transmit; ignored by third-party nodes.
+  msg.len = fillPigletMarker(msg.text);
   esp_now_send(mac, (uint8_t*)&msg, sizeof(msg));
+}
+
+// Maps a 5GHz channel number to its index in core5gStat[]/core5gHits[]
+// (JCMK_CHANNELS[14..39]), or -1 if `ch` isn't a known 5GHz channel.
+static int core5gIndexOf(uint8_t ch) {
+  for (uint8_t i = 14; i < JCMK_NUM_CHANNELS; i++)
+    if (JCMK_CHANNELS[i] == ch) return (int)(i - 14);
+  return -1;
+}
+
+// Folds accumulated per-channel hit counts into the yield EWMA once per 4s
+// window. Called every coreModeTick(); a no-op between windows.
+static void coreYieldUpdate(uint32_t now) {
+  if (coreYieldLastMs == 0) { coreYieldLastMs = now; return; }
+  if (now - coreYieldLastMs < 4000) return;
+  float dt = (float)(now - coreYieldLastMs) / 1000.0f;
+  for (uint8_t i = 0; i < CORE_5G_COUNT; i++) {
+    uint8_t h = core5gHits[i] > 255 ? 255 : (uint8_t)core5gHits[i];
+    sched_on_yield(core5gStat, i, h, h, dt, coreSchedCfg);
+    core5gHits[i] = 0;
+  }
+  coreYieldLastMs = now;
 }
 
 // Send Biscuit Node a role assignment (MSG_ROLE_ASSIGN, type=5) then a channel
@@ -2886,17 +4331,47 @@ static void coreSendBiscuitRoleAndConfig(const uint8_t* mac, uint8_t startIdx, u
   esp_now_send(mac, (uint8_t*)&roleMsg, sizeof(roleMsg));
   delay(10);
 
-  // Step 2: channel config — "channels=1,2,...;dwell=80;role=both"
+  // Step 2: channel config — "channels=1,2,...;dwell=80;role=both". Biscuit's
+  // wire format allows the list in any order; the SET of channels in [startIdx,
+  // endIdx] is exactly what today's plain contiguous split assigned this
+  // node -- unchanged -- but the 5GHz ones among them are reordered by
+  // descending measured yield (core5gStat / YieldSched.h) so the most
+  // productive channels this node has access to are listed first. 2.4GHz
+  // channels (always worth scanning) are kept in natural order first.
+  uint8_t end = (endIdx < JCMK_NUM_CHANNELS) ? endIdx : (JCMK_NUM_CHANNELS - 1);
+  uint8_t lo[JCMK_NUM_CHANNELS]; uint8_t loN = 0;
+  uint8_t hi[JCMK_NUM_CHANNELS]; uint8_t hiN = 0;
+  ChanStat hiStat[JCMK_NUM_CHANNELS];
+  for (uint8_t j = startIdx; j <= end; j++) {
+    uint8_t ch = JCMK_CHANNELS[j];
+    if (ch <= 14) {
+      lo[loN++] = ch;
+    } else {
+      int gi = core5gIndexOf(ch);
+      hi[hiN] = ch;
+      hiStat[hiN] = (gi >= 0) ? core5gStat[gi] : ChanStat{};
+      hiN++;
+    }
+  }
+  uint8_t order[JCMK_NUM_CHANNELS];
+  if (hiN > 0) sched_rank(hiStat, hi, hiN, millis(), coreSchedCfg, order);
+
   jcmk_text_msg_t cfgMsg = {};
   memcpy(cfgMsg.magic, JCMK_MAGIC, 4);
   cfgMsg.type    = 10;  // MSG_CONFIG_UPDATE
   cfgMsg.counter = 0;
 
   String chList = "channels=";
-  uint8_t end = (endIdx < JCMK_NUM_CHANNELS) ? endIdx : (JCMK_NUM_CHANNELS - 1);
-  for (uint8_t j = startIdx; j <= end; j++) {
-    if (j > startIdx) chList += ",";
-    chList += String(JCMK_CHANNELS[j]);
+  bool first = true;
+  for (uint8_t j = 0; j < loN; j++) {
+    if (!first) chList += ",";
+    chList += String(lo[j]);
+    first = false;
+  }
+  for (uint8_t j = 0; j < hiN; j++) {
+    if (!first) chList += ",";
+    chList += String(hi[order[j]]);
+    first = false;
   }
   chList += ";dwell=";
   chList += String((uint32_t)NODE_SCAN_DWELL_MS);
@@ -2914,11 +4389,402 @@ static void coreSendBiscuitRoleAndConfig(const uint8_t* mac, uint8_t startIdx, u
   cfgMsg.text[slen] = '\0';
   esp_now_send(mac, (uint8_t*)&cfgMsg, sizeof(cfgMsg));
 
-  Serial.printf("[CORE] Biscuit role+config sent (ch %d-%d, dwell %dms, role=%s)\n",
+  Serial.printf("[CORE] Biscuit role+config sent (ch %d-%d, dwell %dms, yield-ranked, role=%s)\n",
     JCMK_CHANNELS[startIdx],
     JCMK_CHANNELS[end],
     (int)NODE_SCAN_DWELL_MS,
     roleToStr(role));
+}
+
+// ================================================================
+//  Core-side OTA engine (PIG_MSG_OTA_BEGIN / _DATA / _ACK)
+//  Ported from olosnoks/warhog's coreOta* functions. Pushes a connected
+//  node's app image over the existing ESP-NOW link -- no USB. Images are
+//  staged once per boot from the Core's own SD card (/Firmware/<Board>.ota.bin,
+//  one per PigletBoardType) into PSRAM, since mid-session SD reads are not
+//  reliable once Wi-Fi/BLE are both running. coreOtaStart() just arms a
+//  transfer; coreOtaTick() (called from coreModeTick()) drives it.
+// ================================================================
+static const uint32_t CORE_OTA_BEGIN_RETRY_MS   = 400;      // resend OTA_BEGIN this often
+static const uint32_t CORE_OTA_START_TIMEOUT_MS = 20000;    // node never answered
+static const uint32_t CORE_OTA_ACK_TIMEOUT_MS   = 250;      // no ack progress -> resend window
+static const uint32_t CORE_OTA_STALL_MS         = 10000;    // no ack progress at all -> give up
+static const uint32_t CORE_OTA_RESULT_SHOW_MS   = 15000;    // keep Done/Failed visible this long
+static const uint32_t CORE_OTA_MAX_IMAGE        = 0x330000; // size of an ota_0/ota_1 slot in default_8MB
+static const uint16_t CORE_OTA_CHIP_ESP32C5     = 23;       // esp_image_header_t.chip_id for the C5
+
+static CoreOtaImage coreOtaImages[] = {
+  { PIGLET_BOARD_NODE,    "/Firmware/PigletNode.ota.bin", "Node", nullptr, 0, 0, {0}, {0} },
+  { PIGLET_BOARD_XIAO,    "/Firmware/Piglet.ota.bin",     "XIAO", nullptr, 0, 0, {0}, {0} },
+  { PIGLET_BOARD_TDONGLE, "/Firmware/TDongleC5_Piglet.ota.bin", "TDongle", nullptr, 0, 0, {0}, {0} },
+};
+static const int CORE_OTA_IMAGE_COUNT = (int)(sizeof(coreOtaImages) / sizeof(coreOtaImages[0]));
+
+static struct {
+  CoreOtaPhase phase   = CoreOtaPhase::Idle;
+  int8_t       node    = -1;
+  uint8_t      mac[6]  = {0};
+  uint8_t      session = 0;
+  uint8_t*     image   = nullptr;   // whole node image, in PSRAM (null = none loaded)
+  uint32_t     size    = 0;
+  uint16_t     chunks  = 0;
+  uint8_t      sha[32] = {0};
+  char         loadMsg[28] = {0};
+  uint16_t     base    = 0;         // chunks the node has acknowledged
+  uint16_t     nextSend = 0;
+  uint32_t     startMs = 0, lastBeginMs = 0, ackMs = 0, progressMs = 0, endMs = 0;
+  char         msg[28] = {0};
+} coreOta;
+
+// Written by the ESP-NOW callback, consumed by coreOtaTick().
+static volatile bool     coreOtaGotReady  = false;
+static volatile uint16_t coreOtaAckNext   = 0;
+static volatile uint8_t  coreOtaFinalStat = 0xFF;   // PIG_OTA_ST_DONE / PIG_OTA_ST_ERR_*; 0xFF = none yet
+
+static bool coreOtaBusy() {
+  return coreOta.phase == CoreOtaPhase::Starting || coreOta.phase == CoreOtaPhase::Sending;
+}
+
+// True if a loaded (PSRAM-resident) image is available for pushing to a node
+// of the given board type. Used by the update-prompt/auto-push logic below
+// to avoid offering/attempting a push with nothing to actually send.
+static bool coreOtaHasImage(uint8_t boardType) {
+  for (int i = 0; i < CORE_OTA_IMAGE_COUNT; i++)
+    if (coreOtaImages[i].boardType == boardType) return coreOtaImages[i].image != nullptr;
+  return false;
+}
+
+static void coreOtaSetMsg(const char* m) { snprintf(coreOta.msg, sizeof(coreOta.msg), "%s", m); }
+static void coreOtaLoadFail(const char* m) {
+  snprintf(coreOta.loadMsg, sizeof(coreOta.loadMsg), "%s", m);
+  Serial.printf("[OTA] no image loaded: %s\n", m);
+}
+
+// Load one board's image file from SD into PSRAM, validating its ESP image
+// magic + chip_id. A missing file is not an error here (that board may simply
+// not be part of this mesh) -- it only matters once coreOtaStart() wants it.
+static void coreOtaLoadOne(CoreOtaImage& im) {
+  if (im.image) { heap_caps_free(im.image); im.image = nullptr; }
+  im.size = 0; im.chunks = 0; im.failMsg[0] = 0;
+  if (!SD.exists(im.path)) { snprintf(im.failMsg, sizeof(im.failMsg), "NO IMAGE ON SD"); return; }
+  File f = SD.open(im.path, FILE_READ);
+  if (!f) { snprintf(im.failMsg, sizeof(im.failMsg), "CANNOT OPEN IMAGE"); return; }
+  uint32_t size = (uint32_t)f.size();
+  if (size < 1024 || size > CORE_OTA_MAX_IMAGE) {
+    f.close(); snprintf(im.failMsg, sizeof(im.failMsg), "BAD IMAGE SIZE"); return;
+  }
+  uint8_t* img = (uint8_t*)heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!img) { f.close(); snprintf(im.failMsg, sizeof(im.failMsg), "OUT OF MEMORY"); return; }
+  uint32_t got = 0;
+  uint8_t buf[4096];
+  while (got < size) {
+    uint32_t want = size - got; if (want > sizeof(buf)) want = (uint32_t)sizeof(buf);
+    int n = f.read(buf, want);
+    if (n <= 0) break;
+    memcpy(img + got, buf, (size_t)n);
+    got += (uint32_t)n;
+  }
+  f.close();
+  if (got != size) { heap_caps_free(img); snprintf(im.failMsg, sizeof(im.failMsg), "SD READ ERROR"); return; }
+  if (img[0] != 0xE9) { heap_caps_free(img); snprintf(im.failMsg, sizeof(im.failMsg), "NOT AN APP IMAGE"); return; }
+  uint16_t chip = (uint16_t)(img[12] | (img[13] << 8));
+  if (chip != CORE_OTA_CHIP_ESP32C5) {
+    heap_caps_free(img); snprintf(im.failMsg, sizeof(im.failMsg), "NOT A C5 IMAGE"); return;
+  }
+  mbedtls_sha256(img, size, im.sha, 0);
+  im.image  = img;
+  im.size   = size;
+  im.chunks = (uint16_t)((size + PIG_OTA_CHUNK - 1) / PIG_OTA_CHUNK);
+  Serial.printf("[OTA] %s image loaded: %lu bytes, %u chunks\n", im.label, (unsigned long)size, (unsigned)im.chunks);
+}
+
+// Call once from setup(), right after the SD card mounts. Loads every board's
+// image present on SD and leaves a short per-board summary for the Web UI.
+static void coreOtaPreload() {
+  coreOta.loadMsg[0] = 0;
+  if (!sdOk) { coreOtaLoadFail("NO SD CARD"); return; }
+  if (!SD.exists("/Firmware")) SD.mkdir("/Firmware");
+  int loaded = 0;
+  String summary;
+  for (int i = 0; i < CORE_OTA_IMAGE_COUNT; i++) {
+    coreOtaLoadOne(coreOtaImages[i]);
+    if (coreOtaImages[i].image) loaded++;
+    if (summary.length()) summary += " ";
+    summary += coreOtaImages[i].label;
+    summary += ":";
+    summary += coreOtaImages[i].image ? "ok" : "-";
+  }
+  if (loaded == 0) coreOtaLoadFail("NO FIRMWARE IMAGES ON SD");
+  else snprintf(coreOta.loadMsg, sizeof(coreOta.loadMsg), "%s", summary.c_str());
+}
+
+static void coreOtaClose(CoreOtaPhase endPhase, const char* msg) {
+  coreOta.phase = endPhase;
+  coreOta.endMs = millis();
+  coreOtaSetMsg(msg);
+}
+
+// ESP-NOW callback context: record only, no sends.
+static void coreOtaOnAck(const uint8_t* mac, const uint8_t* data, int len) {
+  if (len < (int)sizeof(pig_ota_ack_t)) return;
+  if (coreOta.phase != CoreOtaPhase::Starting && coreOta.phase != CoreOtaPhase::Sending) return;
+  if (memcmp(mac, coreOta.mac, 6) != 0) return;
+  const pig_ota_ack_t* a = (const pig_ota_ack_t*)data;
+  if (a->session != coreOta.session) return;
+  if (coreOta.node >= 0) coreNodes[coreOta.node].lastHbMs = millis();   // an ack proves the node is alive
+  if (a->status == PIG_OTA_ST_READY) coreOtaGotReady = true;
+  else if (a->status >= PIG_OTA_ST_DONE) coreOtaFinalStat = a->status;
+  if (a->next > coreOtaAckNext) coreOtaAckNext = a->next;
+}
+
+static bool coreOtaStart(uint8_t nodeIdx) {
+  if (coreOtaBusy()) return false;
+  coreOta.node  = (int8_t)nodeIdx;
+  coreOta.phase = CoreOtaPhase::Failed;      // until proven otherwise; keeps msg visible
+  coreOta.endMs = millis();
+  if (!meshCoreActive || nodeIdx >= CORE_MAX_NODES || !coreNodes[nodeIdx].active) {
+    coreOtaSetMsg("NODE NOT CONNECTED"); return false;
+  }
+  uint8_t bt = coreNodes[nodeIdx].boardType;
+  if (bt == PIGLET_BOARD_UNKNOWN) { coreOtaSetMsg("BOARD TYPE UNKNOWN"); return false; }
+  CoreOtaImage* im = nullptr;
+  for (int i = 0; i < CORE_OTA_IMAGE_COUNT; i++)
+    if (coreOtaImages[i].boardType == bt) { im = &coreOtaImages[i]; break; }
+  if (!im || !im->image) {
+    coreOtaSetMsg(im && im->failMsg[0] ? im->failMsg : "NO IMAGE FOR NODE");
+    return false;
+  }
+  coreOta.image  = im->image;
+  coreOta.size   = im->size;
+  coreOta.chunks = im->chunks;
+  memcpy(coreOta.sha, im->sha, 32);
+
+  memcpy(coreOta.mac, coreNodes[nodeIdx].mac, 6);
+  coreOta.session  = (uint8_t)(esp_random() & 0xFF);
+  coreOta.base     = coreOta.nextSend = 0;
+  coreOtaGotReady  = false;
+  coreOtaAckNext   = 0;
+  coreOtaFinalStat = 0xFF;
+  coreOtaSetMsg("");
+  coreOta.startMs     = millis();
+  coreOta.lastBeginMs = 0;
+  coreOta.phase       = CoreOtaPhase::Starting;
+  Serial.printf("[OTA] node %u: %lu bytes, %u chunks, session %u\n", (unsigned)nodeIdx,
+                (unsigned long)coreOta.size, (unsigned)coreOta.chunks, (unsigned)coreOta.session);
+  return true;
+}
+
+static void coreOtaAbort() {
+  if (!coreOtaBusy()) return;
+  coreOtaClose(CoreOtaPhase::Failed, "CANCELLED");   // the node abandons an idle update after 15 s
+}
+
+static CoreOtaStatus coreOtaStatus() {
+  CoreOtaStatus st = {};
+  st.phase      = coreOta.phase;
+  st.nodeIdx    = coreOta.node;
+  st.totalBytes = coreOta.size;
+  uint32_t b    = (uint32_t)coreOta.base * PIG_OTA_CHUNK;
+  st.sentBytes  = b > coreOta.size ? coreOta.size : b;
+  snprintf(st.msg, sizeof(st.msg), "%s", coreOta.msg);
+  snprintf(st.loadMsg, sizeof(st.loadMsg), "%s", coreOta.loadMsg);
+  return st;
+}
+
+static bool coreOtaSendBegin() {
+  pig_ota_begin_t b = {};
+  memcpy(b.magic, JCMK_MAGIC, 4);
+  b.type    = PIG_MSG_OTA_BEGIN;
+  b.session = coreOta.session;
+  b.size    = coreOta.size;
+  b.chunks  = coreOta.chunks;
+  memcpy(b.sha256, coreOta.sha, 32);
+  return esp_now_send(coreOta.mac, (uint8_t*)&b, sizeof(b)) == ESP_OK;
+}
+
+// Returns false if the chunk could not be sent right now (retry next tick).
+static bool coreOtaSendChunk(uint16_t seq) {
+  pig_ota_data_t d;
+  memcpy(d.magic, JCMK_MAGIC, 4);
+  d.type    = PIG_MSG_OTA_DATA;
+  d.session = coreOta.session;
+  d.seq     = seq;
+  uint32_t off = (uint32_t)seq * PIG_OTA_CHUNK;
+  uint32_t n   = coreOta.size - off;
+  if (n > PIG_OTA_CHUNK) n = PIG_OTA_CHUNK;
+  memcpy(d.data, coreOta.image + off, n);
+  d.len = (uint8_t)n;
+  return esp_now_send(coreOta.mac, (uint8_t*)&d, offsetof(pig_ota_data_t, data) + n) == ESP_OK;
+}
+
+static const char* coreOtaErrText(uint8_t st) {
+  switch (st) {
+    case PIG_OTA_ST_ERR_SPACE: return "NODE HAS NO OTA SLOT";   // old flash layout: needs one reflash
+    case PIG_OTA_ST_ERR_WRITE: return "NODE FLASH WRITE ERR";
+    case PIG_OTA_ST_ERR_SHA:   return "NODE: SHA MISMATCH";
+    default:                   return "NODE REJECTED UPDATE";
+  }
+}
+
+// Called every coreModeTick(). No-op unless a transfer is pending/active.
+static void coreOtaTick() {
+  uint32_t now = millis();
+  if (!coreOtaBusy()) {
+    if ((coreOta.phase == CoreOtaPhase::Done || coreOta.phase == CoreOtaPhase::Failed) &&
+        now - coreOta.endMs > CORE_OTA_RESULT_SHOW_MS) {
+      coreOta.phase = CoreOtaPhase::Idle;
+      coreOta.node  = -1;
+    }
+    return;
+  }
+  if (coreOta.node < 0 || !coreNodes[coreOta.node].active) {
+    coreOtaClose(CoreOtaPhase::Failed, "NODE LOST");
+    return;
+  }
+
+  switch (coreOta.phase) {
+    case CoreOtaPhase::Starting:
+      if (coreOtaFinalStat != 0xFF && coreOtaFinalStat != PIG_OTA_ST_DONE) {
+        coreOtaClose(CoreOtaPhase::Failed, coreOtaErrText(coreOtaFinalStat));
+      } else if (coreOtaGotReady) {
+        coreOta.phase = CoreOtaPhase::Sending;
+        coreOta.base = coreOta.nextSend = 0;
+        coreOta.ackMs = coreOta.progressMs = now;
+        Serial.println("[OTA] node ready — sending image");
+      } else if (now - coreOta.startMs > CORE_OTA_START_TIMEOUT_MS) {
+        coreOtaClose(CoreOtaPhase::Failed, "NODE DID NOT REPLY");
+      } else if (coreOta.lastBeginMs == 0 || now - coreOta.lastBeginMs >= CORE_OTA_BEGIN_RETRY_MS) {
+        coreOta.lastBeginMs = now;
+        coreOtaSendBegin();
+      }
+      break;
+
+    case CoreOtaPhase::Sending: {
+      uint8_t fin = coreOtaFinalStat;
+      if (fin == PIG_OTA_ST_DONE) { coreOta.base = coreOta.chunks; coreOtaClose(CoreOtaPhase::Done, "UPDATED - REBOOTING"); return; }
+      if (fin != 0xFF)            { coreOtaClose(CoreOtaPhase::Failed, coreOtaErrText(fin)); return; }
+
+      uint16_t acked = coreOtaAckNext;
+      if (acked > coreOta.chunks) acked = coreOta.chunks;
+      if (acked > coreOta.base) { coreOta.base = acked; coreOta.ackMs = coreOta.progressMs = now; }
+      if (coreOta.nextSend < coreOta.base) coreOta.nextSend = coreOta.base;
+
+      if (now - coreOta.progressMs > CORE_OTA_STALL_MS) { coreOtaClose(CoreOtaPhase::Failed, "TRANSFER STALLED"); return; }
+      // Lost frame or ack: go back to the first unacknowledged chunk.
+      if (coreOta.nextSend > coreOta.base && now - coreOta.ackMs > CORE_OTA_ACK_TIMEOUT_MS) {
+        coreOta.nextSend = coreOta.base;
+        coreOta.ackMs    = now;
+      }
+      while (coreOta.nextSend < coreOta.chunks && coreOta.nextSend < (uint16_t)(coreOta.base + PIG_OTA_WINDOW)) {
+        if (!coreOtaSendChunk(coreOta.nextSend)) break;   // busy radio -> retry next tick
+        coreOta.nextSend++;
+      }
+      break;
+    }
+    default: break;
+  }
+}
+
+// ================================================================
+//  On-device "Update Nodes through Core?" prompt (XIAO nodes) and
+//  automatic push to out-of-date headless PigletNode nodes
+//  (cfg.autoUpdateHeadlessNodes). Both share the single-transfer-at-a-time
+//  coreOta engine above; neither ever starts a push while coreOtaBusy().
+//  Rendered by drawPageMeshNode() below; the mesh-page button handler in
+//  pollButton() calls coreUpdatePromptConfirm() when a press should be
+//  treated as "confirm" (gated on coreUpdatePromptStatus().promptActive).
+// ================================================================
+static const uint32_t CORE_UPDATE_PROMPT_MS = 30000;  // confirm window
+static uint8_t  pendingUpdateNodes[CORE_MAX_NODES];
+static uint8_t  pendingUpdateCount  = 0;
+static bool     updatePromptActive  = false;
+static uint32_t updatePromptStartMs = 0;
+static int8_t   updateExecutingPos  = -1;  // index into pendingUpdateNodes[], -1 = not executing
+
+static bool coreUpdateAlreadyQueued(uint8_t nodeIdx) {
+  for (uint8_t i = 0; i < pendingUpdateCount; i++) if (pendingUpdateNodes[i] == nodeIdx) return true;
+  return false;
+}
+
+// Scans the roster for newly-mismatched XIAO nodes (queued for the on-screen
+// prompt) and headless PigletNode auto-push candidates (pushed immediately,
+// no prompt -- PigletNode has no UI of its own). Called every coreModeTick().
+static void coreUpdateDetect() {
+  for (uint8_t i = 0; i < CORE_MAX_NODES; i++) {
+    CoreNodeInfo& n = coreNodes[i];
+    if (!n.active || !n.isPiglet || n.version[0] == '\0') continue;  // unknown version -> never flagged
+    if (strncmp(n.version, FIRMWARE_VERSION, sizeof(n.version)) == 0) continue;  // matches Core -- fine
+
+    if (n.boardType == PIGLET_BOARD_XIAO) {
+      if (n.updateDeclined || coreUpdateAlreadyQueued(i)) continue;
+      if (!coreOtaHasImage(PIGLET_BOARD_XIAO)) continue;
+      if (pendingUpdateCount < CORE_MAX_NODES) pendingUpdateNodes[pendingUpdateCount++] = i;
+    } else if (n.boardType == PIGLET_BOARD_NODE && cfg.autoUpdateHeadlessNodes) {
+      if (n.autoUpdateAttempted || coreOtaBusy()) continue;
+      if (!coreOtaHasImage(PIGLET_BOARD_NODE)) continue;
+      n.autoUpdateAttempted = true;  // set before starting -- never retry-loop a failing node
+      Serial.printf("[CORE] Auto-updating headless node %d (%s -> %s)\n", i, n.version, FIRMWARE_VERSION);
+      coreOtaStart(i);
+    }
+  }
+}
+
+// Drives the 30 s confirm window and, once confirmed, steps the queue one
+// node at a time through the shared coreOta engine. Called every
+// coreModeTick(), after coreOtaTick() so a just-finished push is reflected
+// immediately. A no-op whenever there's nothing pending/executing.
+static void coreUpdateProcessTick() {
+  uint32_t now = millis();
+
+  if (updateExecutingPos >= 0) {
+    if (coreOtaBusy()) return;  // still sending (or just started) -- wait
+    updateExecutingPos++;
+    if (updateExecutingPos >= (int)pendingUpdateCount) {
+      pendingUpdateCount = 0;
+      updateExecutingPos = -1;
+    } else {
+      coreOtaStart(pendingUpdateNodes[updateExecutingPos]);
+    }
+    return;
+  }
+
+  if (updatePromptActive) {
+    if (now - updatePromptStartMs >= CORE_UPDATE_PROMPT_MS) {
+      for (uint8_t i = 0; i < pendingUpdateCount; i++) {
+        uint8_t idx = pendingUpdateNodes[i];
+        if (idx < CORE_MAX_NODES) coreNodes[idx].updateDeclined = true;
+      }
+      pendingUpdateCount = 0;
+      updatePromptActive = false;
+    }
+    return;
+  }
+
+  if (pendingUpdateCount > 0 && !coreOtaBusy()) {
+    updatePromptActive  = true;
+    updatePromptStartMs = now;
+  }
+}
+
+static CoreUpdatePromptStatus coreUpdatePromptStatus() {
+  CoreUpdatePromptStatus st = {};
+  st.promptActive = updatePromptActive;
+  st.promptRemainingMs = updatePromptActive
+    ? (uint32_t)(CORE_UPDATE_PROMPT_MS - (millis() - updatePromptStartMs)) : 0;
+  st.pendingCount = pendingUpdateCount;
+  st.pushActive   = coreOtaBusy();
+  CoreOtaStatus ota = coreOtaStatus();
+  st.pushNodeIdx  = (ota.nodeIdx >= 0) ? (uint8_t)ota.nodeIdx : 0;  // valid only when pushActive
+  return st;
+}
+
+// Called from the mesh-page button handler when a press lands while
+// coreUpdatePromptStatus().promptActive is true.
+static void coreUpdatePromptConfirm() {
+  if (!updatePromptActive || pendingUpdateCount == 0) return;
+  updatePromptActive = false;
+  updateExecutingPos = 0;
+  coreOtaStart(pendingUpdateNodes[0]);
 }
 
 // ESP-Now receive callback — handles both Node and Core roles
@@ -2939,6 +4805,8 @@ static void jcmkOnRecv(const esp_now_recv_info_t* info,
         memcpy(coreReqBuf[coreReqTail].mac, info->src_addr, 6);
         coreReqBuf[coreReqTail].isBiscuit = (len >= (int)sizeof(jcmk_text_msg_t));
         coreReqBuf[coreReqTail].isPiglet  = jcmkHasPigletMarker(data, len);
+        coreReqBuf[coreReqTail].boardType = jcmkGetPigletBoardType(data, len);
+        jcmkGetPigletVersion(data, len, coreReqBuf[coreReqTail].version);
         coreReqTail = next;
       }
     } else if (type == JCMK_MSG_TEXT && len >= 11) {
@@ -2967,7 +4835,9 @@ static void jcmkOnRecv(const esp_now_recv_info_t* info,
             coreReqBuf[coreReqTail].isBiscuit = (len >= (int)sizeof(jcmk_text_msg_t));
             // TEXT carries scan-line data, not the marker -- conservatively
             // treat as non-Piglet until the node's next heartbeat.
-            coreReqBuf[coreReqTail].isPiglet = false;
+            coreReqBuf[coreReqTail].isPiglet  = false;
+            coreReqBuf[coreReqTail].boardType = PIGLET_BOARD_UNKNOWN;
+            coreReqBuf[coreReqTail].version[0] = '\0';
             coreReqTail = nxt;
           }
         }
@@ -2985,6 +4855,11 @@ static void jcmkOnRecv(const esp_now_recv_info_t* info,
             coreNodes[i].isPiglet = true;
             corePigletUpgraded = true;
           }
+          // Refresh version directly here (ISR-safe memcpy, no flash/SD
+          // access) -- a node that was just pushed a firmware update and
+          // rebooted needs this to clear the mismatch on its very next
+          // heartbeat, not just at (re)registration time.
+          jcmkGetPigletVersion(data, len, coreNodes[i].version);
           found = true; break;
         }
       }
@@ -2994,6 +4869,8 @@ static void jcmkOnRecv(const esp_now_recv_info_t* info,
           memcpy(coreReqBuf[coreReqTail].mac, info->src_addr, 6);
           coreReqBuf[coreReqTail].isBiscuit = (len >= (int)sizeof(jcmk_text_msg_t));
           coreReqBuf[coreReqTail].isPiglet  = jcmkHasPigletMarker(data, len);
+          coreReqBuf[coreReqTail].boardType = jcmkGetPigletBoardType(data, len);
+          jcmkGetPigletVersion(data, len, coreReqBuf[coreReqTail].version);
           coreReqTail = nxt;
         }
       }
@@ -3025,9 +4902,13 @@ static void jcmkOnRecv(const esp_now_recv_info_t* info,
           memcpy(coreReqBuf[coreReqTail].mac, info->src_addr, 6);
           coreReqBuf[coreReqTail].isBiscuit = false;
           coreReqBuf[coreReqTail].isPiglet  = false;  // confirmed on its next heartbeat
+          coreReqBuf[coreReqTail].boardType = PIGLET_BOARD_UNKNOWN;
+          coreReqBuf[coreReqTail].version[0] = '\0';
           coreReqTail = nxt;
         }
       }
+    } else if (type == PIG_MSG_OTA_ACK) {
+      coreOtaOnAck(info->src_addr, data, len);
     }
   } else {
     if (type == JCMK_MSG_CORE_REPLY && !jcmkHaveCore && !jcmkCoreFoundPending) {
@@ -3126,16 +5007,188 @@ static void jcmkOnRecv(const esp_now_recv_info_t* info,
         jcmkSlotIndex = adm->node_index;
         jcmkSlotCount = (adm->node_count > 0) ? adm->node_count : 1;
       }
+    } else if (type == PIG_MSG_OTA_BEGIN && jcmkHaveCore && memcmp(info->src_addr, jcmkCoreMac, 6) == 0
+               && len >= (int)sizeof(pig_ota_begin_t)) {
+      // ---- Core wants to update us. Queue it for the loop; never touch flash from here.
+      if (!nodeOtaBeginPending) { memcpy(&nodeOtaBeginMsg, data, sizeof(nodeOtaBeginMsg)); nodeOtaBeginPending = true; }
+    } else if (type == PIG_MSG_OTA_DATA && nodeOtaActive && jcmkHaveCore
+               && memcmp(info->src_addr, jcmkCoreMac, 6) == 0
+               && len > (int)offsetof(pig_ota_data_t, data)) {
+      const pig_ota_data_t* d = (const pig_ota_data_t*)data;
+      if (d->session == nodeOtaSession && d->len >= 1 && d->len <= PIG_OTA_CHUNK
+          && len >= (int)offsetof(pig_ota_data_t, data) + (int)d->len) {
+        if (d->seq == nodeOtaQNext) {
+          uint8_t nh = (uint8_t)((nodeOtaQHead + 1) % NODE_OTA_QDEPTH);
+          if (nh != nodeOtaQTail) {
+            nodeOtaQ[nodeOtaQHead].len = d->len;
+            memcpy(nodeOtaQ[nodeOtaQHead].data, d->data, d->len);
+            nodeOtaQHead = nh;
+            nodeOtaQNext++;
+          }
+        } else {
+          nodeOtaReack = true;   // stale or out-of-order: tell the Core where we are
+        }
+      }
     }
   }
 }
 
+// Forward declaration -- defined further down this file; meshChOverrideSet()/
+// meshChOverrideClear() below need to re-apply channel assignments immediately.
+static void coreReassignChannels();
+
+// ================================================================
+//  Manual per-node channel-range override (Web UI)
+//  Lets an operator pin a specific node (matched by MAC) to a fixed channel
+//  range instead of the automatic even split in coreReassignChannels() --
+//  e.g. a node with a directional antenna aimed at a specific band. Persisted
+//  to /mesh_channel_overrides.cfg so it survives a reboot; loaded once in
+//  enterCoreMode(). chStart/chEnd are actual channel numbers (e.g. 1, 149),
+//  not JCMK_CHANNELS[] indices -- both must exactly match an entry in
+//  JCMK_CHANNELS[] or the call fails.
+// ================================================================
+#define MESH_CHOVR_MAX CORE_MAX_NODES
+struct MeshChanOverride { uint8_t mac[6]; uint8_t startIdx; uint8_t endIdx; };
+static MeshChanOverride meshChOverrides[MESH_CHOVR_MAX];
+static uint8_t          meshChOverrideCount = 0;
+static const char*      MESH_CHOVR_PATH = "/mesh_channel_overrides.cfg";
+
+static bool meshChannelToIndex(int channel, uint8_t& idxOut) {
+  for (uint8_t i = 0; i < JCMK_NUM_CHANNELS; i++) {
+    if (JCMK_CHANNELS[i] == channel) { idxOut = i; return true; }
+  }
+  return false;
+}
+
+static bool meshMacParse(const String& s, uint8_t* macOut) {
+  unsigned int v[6];
+  if (sscanf(s.c_str(), "%x:%x:%x:%x:%x:%x", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]) != 6) return false;
+  for (int i = 0; i < 6; i++) macOut[i] = (uint8_t)v[i];
+  return true;
+}
+
+static void meshChOverrideSave() {
+  if (!sdOk) return;
+  digitalWrite(PINS.tft_cs, HIGH);
+  if (SD.exists(MESH_CHOVR_PATH)) SD.remove(MESH_CHOVR_PATH);
+  File f = SD.open(MESH_CHOVR_PATH, FILE_WRITE);
+  if (!f) return;
+  f.println("# Manual mesh channel overrides: MAC,startChannel,endChannel");
+  for (uint8_t i = 0; i < meshChOverrideCount; i++) {
+    MeshChanOverride& o = meshChOverrides[i];
+    char line[40];
+    snprintf(line, sizeof(line), "%02X:%02X:%02X:%02X:%02X:%02X,%d,%d",
+      o.mac[0], o.mac[1], o.mac[2], o.mac[3], o.mac[4], o.mac[5],
+      JCMK_CHANNELS[o.startIdx], JCMK_CHANNELS[o.endIdx]);
+    f.println(line);
+  }
+  f.close();
+}
+
+// Call once from enterCoreMode() -- populates the in-memory table from SD.
+static void meshChOverrideLoad() {
+  meshChOverrideCount = 0;
+  if (!sdOk) return;
+  digitalWrite(PINS.tft_cs, HIGH);
+  if (!SD.exists(MESH_CHOVR_PATH)) return;
+  File f = SD.open(MESH_CHOVR_PATH, FILE_READ);
+  if (!f) return;
+  while (f.available() && meshChOverrideCount < MESH_CHOVR_MAX) {
+    String line = f.readStringUntil('\n');
+    line.trim();
+    if (line.length() == 0 || line[0] == '#') continue;
+    int c1 = line.indexOf(',');
+    int c2 = (c1 >= 0) ? line.indexOf(',', c1 + 1) : -1;
+    if (c1 < 0 || c2 < 0) continue;
+    uint8_t mac[6];
+    if (!meshMacParse(line.substring(0, c1), mac)) continue;
+    uint8_t si, ei;
+    int chStart = line.substring(c1 + 1, c2).toInt();
+    int chEnd   = line.substring(c2 + 1).toInt();
+    if (!meshChannelToIndex(chStart, si) || !meshChannelToIndex(chEnd, ei)) continue;
+    if (ei < si) { uint8_t t = si; si = ei; ei = t; }
+    memcpy(meshChOverrides[meshChOverrideCount].mac, mac, 6);
+    meshChOverrides[meshChOverrideCount].startIdx = si;
+    meshChOverrides[meshChOverrideCount].endIdx   = ei;
+    meshChOverrideCount++;
+  }
+  f.close();
+  Serial.printf("[CORE] Loaded %d channel override(s)\n", (int)meshChOverrideCount);
+}
+
+static bool meshChOverrideFind(const uint8_t* mac, uint8_t& startIdx, uint8_t& endIdx) {
+  for (uint8_t i = 0; i < meshChOverrideCount; i++) {
+    if (memcmp(meshChOverrides[i].mac, mac, 6) == 0) {
+      startIdx = meshChOverrides[i].startIdx;
+      endIdx   = meshChOverrides[i].endIdx;
+      return true;
+    }
+  }
+  return false;
+}
+
+// ---- Public API, used by the Web UI handlers further down ----
+static uint8_t meshChOverrideGetCount() { return meshChOverrideCount; }
+
+static bool meshChOverrideGetAt(uint8_t idx, uint8_t* macOut, uint16_t& chStartOut, uint16_t& chEndOut) {
+  if (idx >= meshChOverrideCount) return false;
+  memcpy(macOut, meshChOverrides[idx].mac, 6);
+  chStartOut = JCMK_CHANNELS[meshChOverrides[idx].startIdx];
+  chEndOut   = JCMK_CHANNELS[meshChOverrides[idx].endIdx];
+  return true;
+}
+
+static bool meshChOverrideSet(const uint8_t* mac, int chStart, int chEnd) {
+  uint8_t si, ei;
+  if (!meshChannelToIndex(chStart, si) || !meshChannelToIndex(chEnd, ei)) return false;
+  if (ei < si) { uint8_t t = si; si = ei; ei = t; }
+  for (uint8_t i = 0; i < meshChOverrideCount; i++) {
+    if (memcmp(meshChOverrides[i].mac, mac, 6) == 0) {
+      meshChOverrides[i].startIdx = si;
+      meshChOverrides[i].endIdx   = ei;
+      meshChOverrideSave();
+      if (meshCoreActive) coreReassignChannels();
+      return true;
+    }
+  }
+  if (meshChOverrideCount >= MESH_CHOVR_MAX) return false;
+  memcpy(meshChOverrides[meshChOverrideCount].mac, mac, 6);
+  meshChOverrides[meshChOverrideCount].startIdx = si;
+  meshChOverrides[meshChOverrideCount].endIdx   = ei;
+  meshChOverrideCount++;
+  meshChOverrideSave();
+  if (meshCoreActive) coreReassignChannels();
+  return true;
+}
+
+static bool meshChOverrideClear(const uint8_t* mac) {
+  for (uint8_t i = 0; i < meshChOverrideCount; i++) {
+    if (memcmp(meshChOverrides[i].mac, mac, 6) == 0) {
+      for (uint8_t j = i; j < meshChOverrideCount - 1; j++) meshChOverrides[j] = meshChOverrides[j + 1];
+      meshChOverrideCount--;
+      meshChOverrideSave();
+      if (meshCoreActive) coreReassignChannels();
+      return true;
+    }
+  }
+  return false;
+}
+
 // ---- Core mode helpers (main loop only) ----
-static void coreFindOrAddNode(const uint8_t* mac, bool isBiscuit, bool isPiglet) {
+static void coreFindOrAddNode(const uint8_t* mac, bool isBiscuit, bool isPiglet, uint8_t boardType, const char* version) {
   for (uint8_t i = 0; i < CORE_MAX_NODES; i++) {
     if (coreNodes[i].active && memcmp(coreNodes[i].mac, mac, 6) == 0) {
       coreNodes[i].lastHbMs = millis();
       if (isPiglet) coreNodes[i].isPiglet = true;  // never downgrade once confirmed
+      if (coreNodes[i].boardType == PIGLET_BOARD_UNKNOWN) coreNodes[i].boardType = boardType;
+      // A changed version (e.g. just pushed a firmware update and rebooted)
+      // needs a fresh mismatch evaluation -- clear any stale decline/attempt.
+      if (version[0] && strncmp(coreNodes[i].version, version, sizeof(coreNodes[i].version)) != 0) {
+        strncpy(coreNodes[i].version, version, sizeof(coreNodes[i].version) - 1);
+        coreNodes[i].version[sizeof(coreNodes[i].version) - 1] = '\0';
+        coreNodes[i].updateDeclined      = false;
+        coreNodes[i].autoUpdateAttempted = false;
+      }
       return;
     }
   }
@@ -3144,6 +5197,11 @@ static void coreFindOrAddNode(const uint8_t* mac, bool isBiscuit, bool isPiglet)
       coreNodes[i].active = true; coreNodes[i].lastHbMs = millis();
       coreNodes[i].recordsRx = 0; coreNodes[i].isBiscuit = isBiscuit;
       coreNodes[i].isPiglet = isPiglet; coreNodes[i].slotIndex = 0;
+      coreNodes[i].boardType = boardType;
+      strncpy(coreNodes[i].version, version, sizeof(coreNodes[i].version) - 1);
+      coreNodes[i].version[sizeof(coreNodes[i].version) - 1] = '\0';
+      coreNodes[i].updateDeclined      = false;
+      coreNodes[i].autoUpdateAttempted = false;
       memcpy(coreNodes[i].mac, mac, 6);
       coreNodes[i].role = cfgRoleForMac(mac);  // wifi/ble/both from /wardriver.cfg
       coreNodeCount++; jcmkAddPeer(mac);
@@ -3171,6 +5229,17 @@ static void coreReassignChannels() {
     coreNodes[slots[n]].startIdx = startIdx;
     coreNodes[slots[n]].endIdx   = (n < count-1) ? (startIdx+perNode-1) : (JCMK_NUM_CHANNELS-1);
     startIdx += perNode;
+  }
+
+  // Manual overrides win over the even split for any matching MAC -- applied
+  // after the split so an overridden node's range doesn't skew how the
+  // remaining channels are divided among everyone else.
+  for (uint8_t n = 0; n < count; n++) {
+    uint8_t si, ei;
+    if (meshChOverrideFind(coreNodes[slots[n]].mac, si, ei)) {
+      coreNodes[slots[n]].startIdx = si;
+      coreNodes[slots[n]].endIdx   = ei;
+    }
   }
   coreAssignVer++;
 
@@ -3251,6 +5320,9 @@ static void coreSendHeartbeatToAll() {
   esp_now_send(JCMK_BCAST, (uint8_t*)&msg, sizeof(msg));
 }
 
+// ---------------- Wardrive Go BLE bridge (in separate header to avoid Arduino ctags bug) ----------------
+#include "WardriveGoBLE.h"
+
 static void coreParseAndLogText(const char* line) {
   String s(line);
   int p0=s.indexOf(','); if(p0<0)return;
@@ -3261,9 +5333,15 @@ static void coreParseAndLogText(const char* line) {
   String auth=s.substring(p1+1,p2);
   int ch=s.substring(p2+1,p3).toInt(), rssi=s.substring(p3+1).toInt();
   GpsFix g = captureGpsFix();
+  wardriveGoPushAp(bssid, ssid, auth, ch, rssi);
   digitalWrite(PINS.tft_cs, HIGH);
   if (appendWigleRow(bssid, ssid, auth, iso8601NowUTC(), ch, rssi, g.lat, g.lon, g.altM, g.accM)) {
     coreRecordsRx++;
+  }
+  // Feed the yield tracker regardless of source node -- see core5gStat above.
+  if (ch > 14) {
+    int gi = core5gIndexOf((uint8_t)ch);
+    if (gi >= 0) core5gHits[gi]++;
   }
 }
 
@@ -3285,6 +5363,7 @@ static void enterCoreMode() {
   coreAssignVer=0; coreHbCounter=0; coreLastHbMs=0;
   coreReqHead=coreReqTail=0; coreTextHead=coreTextTail=0; coreBleHead=coreBleTail=0;
   memset(coreNodes, 0, sizeof(coreNodes));
+  meshChOverrideLoad();
   // Mesh mode owns the WiFi stack — prevent stopAPIfAllowed() from firing
   // WiFi.disconnect(true,true) after esp_now_init() would kill the ESP-Now driver.
   apWindowActive = false;
@@ -3310,12 +5389,20 @@ static void enterCoreMode() {
   meshCoreActive=true;
   pageNeedsInit[4]=true;  // force TFT header redraw for Core mode
   Serial.println("[CORE] Ready — listening for nodes on ch 6");
+
+  // Wardrive Go BLE bridge -- only ever active while on this page, gated on
+  // the config toggle. Relays every node-forwarded AP (coreParseAndLogText())
+  // plus this Core's own GPS.
+  if (cfg.wardriveGoBridge) wardriveGoBleBegin(true);
 }
 
 static void exitCoreMode() {
   Serial.println("[CORE] Exiting Core mode");
   if (meshCoreActive) esp_now_deinit();
   meshCoreActive=false; coreNodeCount=0;
+
+  wardriveGoBleStop();  // no-op if it was never begun
+
   WiFi.mode(WIFI_OFF); delay(150);
   WiFi.setAutoReconnect(true);  // restore auto-reconnect for normal wardriving
   WiFi.mode(WIFI_STA); delay(100);
@@ -3327,9 +5414,23 @@ static void exitCoreMode() {
 static void coreModeTick() {
   if (!meshCoreActive) return;
   uint32_t now=millis();
+
+  wardriveGoBleTick();  // no-op unless the bridge was begun (cfg.wardriveGoBridge)
+
+  // Relay this Core's own GPS fix ~1 Hz, independent of node traffic.
+  {
+    static uint32_t wgGpsMs = 0;
+    if (gpsHasFix && now - wgGpsMs >= 1000) {
+      wgGpsMs = now;
+      int sats = gps.satellites.isValid() ? (int)gps.satellites.value() : 0;
+      wardriveGoPushGps(gps.location.lat(), gps.location.lng(),
+                         gps.altitude.isValid() ? gps.altitude.meters() : 0.0, sats);
+    }
+  }
+
   while (coreReqHead!=coreReqTail) {
     uint8_t i=coreReqHead; coreReqHead=(coreReqHead+1)%CORE_REQ_QUEUE;
-    coreFindOrAddNode(coreReqBuf[i].mac, coreReqBuf[i].isBiscuit, coreReqBuf[i].isPiglet);
+    coreFindOrAddNode(coreReqBuf[i].mac, coreReqBuf[i].isBiscuit, coreReqBuf[i].isPiglet, coreReqBuf[i].boardType, coreReqBuf[i].version);
     coreReassignChannels();
   }
   if (corePigletUpgraded) {
@@ -3344,6 +5445,17 @@ static void coreModeTick() {
     uint8_t i=coreBleHead; coreBleHead=(coreBleHead+1)%CORE_BLE_QUEUE;
     coreLogBleObs(coreBleBuf[i]);
   }
+  // Fold this window's per-channel hit counts into the yield EWMA (no-op
+  // between 4s windows) -- see core5gStat / coreSendBiscuitRoleAndConfig.
+  coreYieldUpdate(now);
+  // Drive any in-flight push of firmware to a connected node (no-op unless
+  // coreOtaStart() has armed one) -- see the Core-side OTA engine above.
+  coreOtaTick();
+  // Queue newly-mismatched nodes for the on-device update prompt / headless
+  // auto-push, then advance the prompt countdown and step the confirmed
+  // queue through coreOtaStart() one node at a time.
+  coreUpdateDetect();
+  coreUpdateProcessTick();
   // Heartbeat + ADMIN refresh — nodes that missed the ADMIN while scanning recover here.
   if (now-coreLastHbMs>=CORE_HB_MS) { coreLastHbMs=now; coreSendHeartbeatToAll(); coreResendAdminToAll(); }
   bool changed=false;
@@ -3365,7 +5477,14 @@ static void coreModeTick() {
 //  window (heartbeat + NODE_ADMIN_WIN_MS) before the next cycle.
 // ================================================================
 static void nodeDoScanTick() {
+  // The Wardrive Go app's channel selection takes effect here, not just as a filter
+  // on what gets reported to it -- but a real Biscuit Core's channel assignment still
+  // wins if both happen to be active at once (biscuitChannelCount checked first below).
+  bool useWgChannels = !biscuitChannelCount &&
+                       wardriveGoChannelOverride(wgOverrideChannels, &wgOverrideCount);
+
   uint8_t numCh = biscuitChannelCount ? biscuitChannelCount :
+                  useWgChannels ? wgOverrideCount :
                   ((jcmkEndIdx >= jcmkStartIdx) ? (jcmkEndIdx - jcmkStartIdx + 1) : 0);
   if (numCh == 0) return;
 
@@ -3390,8 +5509,10 @@ static void nodeDoScanTick() {
     }
 
     uint8_t chIdx = jcmkStartIdx + nodeScanChOffset;
-    if (!biscuitChannelCount && chIdx >= JCMK_NUM_CHANNELS) { nodeScanChOffset++; return; }
-    uint8_t channel = biscuitChannelCount ? biscuitChannels[nodeScanChOffset] : JCMK_CHANNELS[chIdx];
+    if (!biscuitChannelCount && !useWgChannels && chIdx >= JCMK_NUM_CHANNELS) { nodeScanChOffset++; return; }
+    uint8_t channel = biscuitChannelCount ? biscuitChannels[nodeScanChOffset]
+                     : useWgChannels      ? wgOverrideChannels[nodeScanChOffset]
+                                          : JCMK_CHANNELS[chIdx];
 
     // Async scan of this single channel only (no blocking)
     int16_t rc = WiFi.scanNetworks(/*async*/true, /*hidden*/true,
@@ -3425,6 +5546,13 @@ static void nodeDoScanTick() {
         if (cfg.dedupEnabled && !gFwdSeen.firstTime(bssid)) continue;  // already forwarded
         String ssid  = WiFi.SSID(i);
         String auth  = authModeToString(WiFi.encryptionType(i));
+        int    ch    = WiFi.channel(i);
+        int    rssi  = WiFi.RSSI(i);
+
+        // Pushed before the Biscuit bracket-notation rewrite below so the
+        // phone always gets the plain WiGLE-style auth token (OPEN/WPA2/...).
+        wardriveGoPushAp(bssid, ssid, auth, ch, rssi);
+
         if (biscuitPlainReplyPending) {
           if (auth == "OPEN") auth = "[OPEN]";
           else if (auth == "WEP") auth = "[WEP]";
@@ -3436,8 +5564,6 @@ static void nodeDoScanTick() {
           else if (auth == "WPA2WPA3") auth = "[WPA2_WPA3_PSK]";
           else auth = "[UNDEFINED]";
         }
-        int    ch    = WiFi.channel(i);
-        int    rssi  = WiFi.RSSI(i);
         String line  = bssid + "," + ssid + "," + auth + ","
                      + String(ch) + "," + String(rssi) + ",W";
         // Log the exact payload content -- we've verified scanning finds
@@ -3460,6 +5586,7 @@ static void nodeDoScanTick() {
         String auth  = authModeToString(WiFi.encryptionType(i));
         int    ch    = WiFi.channel(i);
         int    rssi  = WiFi.RSSI(i);
+        wardriveGoPushAp(bssid, ssid, auth, ch, rssi);
         String line  = bssid + "," + ssid + "," + auth + ","
                      + String(ch) + "," + String(rssi) + ",W";
         jcmkPendingPush(line);
@@ -3571,6 +5698,10 @@ static void enterNodeMode() {
 
   meshNodeActive = true;
   Serial.println("[MESH] ESP-Now ready — searching for Core on ch 6...");
+
+  // Wardrive Go BLE bridge -- only ever active while on this page, gated on
+  // the config toggle. Relays this node's own finds (see nodeDoScanTick()).
+  if (cfg.wardriveGoBridge) wardriveGoBleBegin(false);
 }
 
 // Exit mesh node mode — call when leaving page 4
@@ -3579,6 +5710,8 @@ static void exitNodeMode() {
   if (meshNodeActive) esp_now_deinit();
   meshNodeActive = false;
   jcmkHaveCore   = false;
+
+  wardriveGoBleStop();  // no-op if it was never begun
 
   // Full WiFi stack reset: OFF then STA gives a clean state after esp_now_deinit
   WiFi.mode(WIFI_OFF);
@@ -3598,6 +5731,20 @@ static void exitNodeMode() {
 static void nodeModeTick() {
   if (!meshNodeActive) return;
   uint32_t now = millis();
+
+  wardriveGoBleTick();  // no-op unless the bridge was begun (cfg.wardriveGoBridge)
+  wardriveGoSetGpsPresent(gps.charsProcessed() > 0);
+
+  // Relay this node's own GPS fix ~1 Hz, independent of ESP-NOW pairing state.
+  {
+    static uint32_t wgGpsMs = 0;
+    if (gpsHasFix && now - wgGpsMs >= 1000) {
+      wgGpsMs = now;
+      int sats = gps.satellites.isValid() ? (int)gps.satellites.value() : 0;
+      wardriveGoPushGps(gps.location.lat(), gps.location.lng(),
+                         gps.altitude.isValid() ? gps.altitude.meters() : 0.0, sats);
+    }
+  }
 
   // Consume pending core-found event from the ESP-Now callback
   if (jcmkCoreFoundPending) {
@@ -3687,25 +5834,59 @@ static void nodeModeTick() {
       }
     }
   }
-
-  // Per-channel async scan — runs while connected to Core, but never during a
-  // BLE window (an active Wi-Fi scan would starve BLE of coex airtime) and
-  // never on a BLE-only node.
-  // jcmkPigletSlotTick() only ever acts for confirmed-Piglet pairings, and
-  // only in the gap between scans, so it never affects scan timing itself.
-  if (jcmkHaveCore) {
-    jcmkPigletSlotTick();
-    if (!bleWindowActive && jcmkRole != NODE_ROLE_BLE) nodeDoScanTick();
-  }
-#else
-  // Per-channel async scan — runs continuously while connected to Core.
-  // jcmkPigletSlotTick() only ever acts for confirmed-Piglet pairings, and
-  // only in the gap between scans, so it never affects scan timing itself.
-  if (jcmkHaveCore) {
-    jcmkPigletSlotTick();
-    nodeDoScanTick();
-  }
 #endif
+
+  // Per-channel async scan — runs continuously while connected to Core, OR
+  // while the Wardrive Go bridge is enabled even with no Core at all, so a
+  // solo Node (no mesh coordinator in range) still scans and feeds the phone
+  // app instead of sitting idle on "Searching..." forever. The CORE_REQUEST
+  // backoff above keeps announcing in the background either way, so a real
+  // coordinator can still be picked up later without needing a restart.
+  // jcmkPigletSlotTick() only ever acts for confirmed-Piglet pairings, and
+  // only in the gap between scans, so it never affects scan timing itself.
+  // Drive any in-flight firmware push from a Piglet/XIAO Core (no-op unless
+  // one is pending/active) -- see the Node-side OTA receiver above. Scanning
+  // is paused for the duration (nodeOtaStart() parks the radio on ch 6).
+  nodeOtaTick();
+
+  if ((jcmkHaveCore || cfg.wardriveGoBridge) && !nodeOtaActive) {
+    jcmkPigletSlotTick();
+#if PIGLET_HAS_BLE
+    if (!bleWindowActive && jcmkRole != NODE_ROLE_BLE) nodeDoScanTick();
+#else
+    nodeDoScanTick();
+#endif
+  }
+}
+
+// Short label for the "WG: ..." indicator that replaces the Hold hint when
+// cfg.wardriveGoBridge is on. Only three states are shown: NimBLE doesn't
+// expose a separate "streaming" state since subscribe implies streaming.
+static const char* wgStatusLabel() {
+  if (!wardriveGoBridgeRunning())   return "WG: off";
+  if (wardriveGoBridgeConnected())  return "WG: connected";
+  return "WG: advertising";
+}
+
+// Scrolling window into a longer string, for display space too small to show it all
+// at once (e.g. a multi-channel Wardrive Go `-ch` selection). Advances by one
+// character roughly every redraw (the Mesh page redraws at a ~500ms cadence), with a
+// gap before it repeats so it reads as a continuous loop rather than jumping.
+static const char* scrollText(const char* full, uint8_t windowChars) {
+  static char out[24];
+  size_t flen = strlen(full);
+  if (windowChars >= sizeof(out)) windowChars = sizeof(out) - 1;
+  if (flen <= windowChars) {
+    strncpy(out, full, sizeof(out) - 1); out[sizeof(out) - 1] = '\0';
+    return out;
+  }
+  char padded[160];
+  snprintf(padded, sizeof(padded), "%s   ", full);
+  size_t plen = strlen(padded);
+  uint32_t pos = (millis() / 500) % plen;
+  for (uint8_t i = 0; i < windowChars; i++) out[i] = padded[(pos + i) % plen];
+  out[windowChars] = '\0';
+  return out;
 }
 
 // ================================================================
@@ -3715,6 +5896,60 @@ static void drawPageMeshNode() {
   int W = tft.width();
 
   if (meshCoreActive) {
+    CoreUpdatePromptStatus ups = coreUpdatePromptStatus();
+    if (ups.promptActive || ups.pushActive) {
+      // A pending node-firmware mismatch takes over the whole page -- this
+      // replaces the normal Core status layout rather than overlaying it.
+      // The mesh-page button handler (pollButton()) consumes a press as
+      // confirm while ups.promptActive, instead of advancing the page.
+      pageNeedsInit[4] = true;  // force a clean redraw once the overlay ends
+      tft.fillScreen(BLACK);
+      tft.setTextColor(WHITE, BLACK); tft.setTextSize(1);
+      tft.setCursor(2, 2);
+      tft.print(ups.pushActive ? "Updating Node" : "Update Node?");
+      tft.drawFastHLine(0, 12, W, WHITE);
+
+      uint8_t idx = ups.pushActive ? ups.pushNodeIdx : pendingUpdateNodes[0];
+      tft.setCursor(2, 18);
+      if (idx < CORE_MAX_NODES && coreNodes[idx].active) {
+        uint8_t* m = coreNodes[idx].mac;
+        char buf[18];
+        snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X",
+                 m[0], m[1], m[2], m[3], m[4], m[5]);
+        tft.print(buf);
+      } else {
+        tft.print("--:--:--:--:--:--");
+      }
+
+      if (!ups.pushActive && ups.pendingCount > 1) {
+        // Accurate only before a push starts -- pendingCount is the whole
+        // batch, not a "remaining" count, so it's not shown mid-push.
+        tft.setCursor(2, 30);
+        char qb[20]; snprintf(qb, sizeof(qb), "+%d more queued", ups.pendingCount - 1);
+        tft.print(qb);
+      }
+
+      if (ups.pushActive) {
+        CoreOtaStatus ota = coreOtaStatus();
+        tft.setCursor(2, 44);
+        tft.print("Updating...");
+        float pct = ota.totalBytes ? (float)ota.sentBytes / (float)ota.totalBytes : 0.0f;
+        int barW = W - 4;
+        tft.drawRect(2, 56, barW, 10, WHITE);
+        int fillW = (int)((barW - 2) * pct);
+        if (fillW > 0) tft.fillRect(3, 57, fillW, 8, COLOR_GREEN);
+      } else {
+        tft.setCursor(2, 44);
+        uint32_t secLeft = (ups.promptRemainingMs + 999) / 1000;
+        char cb[22]; snprintf(cb, sizeof(cb), "Press=Yes (%lus)", (unsigned long)secLeft);
+        tft.print(cb);
+        tft.setCursor(2, 58);
+        tft.setTextColor(0x4208, BLACK); tft.print("Ignore = Skip");
+        tft.setTextColor(WHITE, BLACK);
+      }
+      return;
+    }
+
     // ---- Core mode ----
     if (pageNeedsInit[4]) {
       pageNeedsInit[4] = false;
@@ -3779,9 +6014,14 @@ static void drawPageMeshNode() {
     tft.print(gpsHasFix ? "GPS: FIX" : "GPS: ---");
     tft.setTextColor(WHITE, BLACK);
 
-    // Hint (y=110)
+    // Hint (y=110), or Wardrive Go status if the bridge is enabled
     tft.fillRect(0, 110, W, 10, BLACK); tft.setCursor(2, 111);
-    tft.setTextColor(0x4208, BLACK); tft.print("Hold btn = Node mode");
+    if (cfg.wardriveGoBridge) {
+      tft.setTextColor(wardriveGoBridgeConnected() ? COLOR_GREEN : COLOR_YELLOW, BLACK);
+      tft.print(wgStatusLabel());
+    } else {
+      tft.setTextColor(0x4208, BLACK); tft.print("Hold btn = Node mode");
+    }
     tft.setTextColor(WHITE, BLACK);
 
   } else {
@@ -3816,9 +6056,17 @@ static void drawPageMeshNode() {
 
     tft.fillRect(0, 51, W, 10, BLACK); tft.setCursor(2, 52);
     tft.print("Ch: ");
-    if (jcmkAssignVer>0 && jcmkStartIdx<JCMK_NUM_CHANNELS && jcmkEndIdx<JCMK_NUM_CHANNELS) {
-      tft.print(JCMK_CHANNELS[jcmkStartIdx]); tft.print("-"); tft.print(JCMK_CHANNELS[jcmkEndIdx]);
-    } else { tft.print("all"); }
+    {
+      uint8_t wgCh[48]; uint8_t wgN = 0;
+      if (wardriveGoChannelOverride(wgCh, &wgN)) {
+        char list[160]; int len = 0;
+        for (uint8_t i = 0; i < wgN && len < (int)sizeof(list) - 5; i++)
+          len += snprintf(list + len, sizeof(list) - len, i ? ",%u" : "%u", (unsigned)wgCh[i]);
+        tft.print(scrollText(list, 20));
+      } else if (jcmkAssignVer>0 && jcmkStartIdx<JCMK_NUM_CHANNELS && jcmkEndIdx<JCMK_NUM_CHANNELS) {
+        tft.print(JCMK_CHANNELS[jcmkStartIdx]); tft.print("-"); tft.print(JCMK_CHANNELS[jcmkEndIdx]);
+      } else { tft.print("all"); }
+    }
 
     tft.fillRect(0, 64, W, 10, BLACK); tft.setCursor(2, 65);
     tft.print("Found: "); tft.print(jcmkNetworksFound);
@@ -3838,9 +6086,14 @@ static void drawPageMeshNode() {
     tft.fillRect(0, 103, W, 10, BLACK); tft.setCursor(2, 104);
     tft.print("ENOW ch: "); tft.print(JCMK_ESPNOW_CH);
 
-    // Hold hint
+    // Hold hint (y=117), or Wardrive Go status if the bridge is enabled
     tft.fillRect(0, 117, W, 10, BLACK); tft.setCursor(2, 118);
-    tft.setTextColor(0x4208, BLACK); tft.print("Hold btn = Core mode");
+    if (cfg.wardriveGoBridge) {
+      tft.setTextColor(wardriveGoBridgeConnected() ? COLOR_GREEN : COLOR_YELLOW, BLACK);
+      tft.print(wgStatusLabel());
+    } else {
+      tft.setTextColor(0x4208, BLACK); tft.print("Hold btn = Core mode");
+    }
     tft.setTextColor(WHITE, BLACK);
   }
 }
@@ -3904,10 +6157,15 @@ static bool initSD_SharedSPI() {
 #include "WebUI_HTML.h"
 
 // ---------------- Web Handlers ----------------
-static void handleRoot() { server.sendHeader("Cache-Control", "no-store"); server.send_P(200, "text/html", INDEX_HTML); }
+static void handleRoot() {
+  // Signals waitForCoreBootWindowOrTimeout() that an operator has reached
+  // the Web UI during the boot-time Core-mode connect window.
+  webUiClientSeen = true;
+  server.sendHeader("Cache-Control", "no-store"); server.send_P(200, "text/html", INDEX_HTML);
+}
 
 static void handleStatus() {
-  DynamicJsonDocument doc(3072);  // heap, not stack — avoids task stack overflow; bumped for ssidWhitelist1..10
+  JsonDocument doc(psramJsonAllocator());  // heap, not stack — avoids task stack overflow; bumped for ssidWhitelist1..10
   bool allowScan = scanningEnabled && sdOk && (userScanOverride || !autoPaused);
   doc["scanningEnabled"] = scanningEnabled;
   doc["allowScan"] = allowScan;
@@ -3948,6 +6206,7 @@ static void handleStatus() {
   JsonObject c = doc.createNestedObject("config");
   c["wigleBasicToken"] = cfg.wigleBasicToken;
   c["wdgwarsApiKey"]   = cfg.wdgwarsApiKey;
+  c["wardriftApiKey"]  = cfg.wardriftApiKey;
   c["homeSsid"] = cfg.homeSsid;
   c["homePsk"] = cfg.homePsk.length() ? "(set)" : "";
   c["wardriverSsid"] = cfg.wardriverSsid;
@@ -3962,37 +6221,110 @@ static void handleStatus() {
   c["autoStartAfterUpload"] = cfg.autoStartAfterUpload;
   c["bleEnabled"] = cfg.bleEnabled;
   c["uploadOnNetworkSeen"] = cfg.uploadOnNetworkSeen;
+  c["wardriveGoBridge"] = cfg.wardriveGoBridge;
+  c["autoUpdateHeadlessNodes"] = cfg.autoUpdateHeadlessNodes;
   for (int i = 0; i < 10; i++) {
     c[String("ssidWhitelist") + String(i + 1)] = cfg.ssidWhitelist[i];
   }
 
-  String out; serializeJson(doc, out);
+  String out; out.reserve(measureJson(doc) + 1); serializeJson(doc, out);
   server.send(200, "application/json", out);
 }
 
-static void addDirFiles(JsonArray arr, const char* dir) {
-  digitalWrite(PINS.tft_cs, HIGH);
-  File root = SD.open(dir);
-  if (!root) return;
-  File f = root.openNextFile();
-  while (f) {
-    String fullPath = normalizeSdPath(dir, f.name());
-    if (fullPath.length() > 0) {
-      JsonObject o = arr.createNestedObject();
-      o["name"] = fullPath;
-      o["size"] = (uint32_t)f.size();
+// Minimum internal free heap to keep in reserve while walking a directory.
+// Each fopen()/fclose() cycle here (via SD.open()'s underlying VFS layer)
+// permanently loses roughly 100-130 bytes of internal heap with no recovery
+// -- unaffected by shrinking the file's stdio buffer via setBufferSize(), so
+// the loss isn't that buffer; it's deeper in the Arduino core's newlib/VFS
+// fopen() plumbing, outside this codebase's control. The Web UI now only
+// ever requests one page (default 50 files) at a time via offset/limit,
+// which keeps a normal page far under this floor; it remains as a safety
+// net for a worst-case jump to a very large offset on a directory with many
+// thousands of files.
+static const uint32_t DIR_LISTING_HEAP_FLOOR = 24576;
+
+// Walks /logs then /uploaded as one continuous, stably-ordered sequence,
+// skipping the first `offset` entries and collecting up to `limit` of them
+// into `arr`. Peeking one entry past the page sets `hasMore` without
+// including it, so the Web UI's "Load More" button only appears when there
+// really is another page. Returns true if the heap-floor circuit breaker
+// had to stop the walk early.
+static bool collectFilesPage(JsonArray arr, uint32_t offset, uint32_t limit, bool& hasMore) {
+  hasMore = false;
+  uint32_t index = 0;
+  bool floorHit = false;
+  const char* dirs[] = { "/logs", "/uploaded" };
+
+  for (const char* dir : dirs) {
+    if (floorHit) break;
+    digitalWrite(PINS.tft_cs, HIGH);
+    File root = SD.open(dir);
+    if (!root) continue;
+
+    File f = root.openNextFile();
+    while (f) {
+      if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < DIR_LISTING_HEAP_FLOOR) {
+        f.close();
+        floorHit = true;
+        break;
+      }
+
+      if (index < offset) {
+        // Still skipping toward the requested page -- nothing to build yet.
+        f.close();
+        index++;
+        f = root.openNextFile();
+        continue;
+      }
+
+      if ((uint32_t)arr.size() >= limit) {
+        // Page is already full; this file's mere existence means there's
+        // another page, so stop without doing any more work on it.
+        f.close();
+        hasMore = true;
+        break;
+      }
+
+      // Every fopen() in the Arduino core's VFS layer unconditionally allocates
+      // a 4096-byte stdio buffer via setvbuf() (DEFAULT_FILE_BUFFER_SIZE in
+      // vfs_api.cpp), even though this loop never reads file content -- .size()
+      // below is served from the fstat() already cached in the File's
+      // constructor. Shrinking the buffer immediately after open (must be the
+      // very next call per the library's own doc comment) reduces peak
+      // per-file memory pressure/fragmentation.
+      f.setBufferSize(64);
+
+      String fullPath = normalizeSdPath(dir, f.name());
+      if (fullPath.length() > 0) {
+        JsonObject o = arr.createNestedObject();
+        o["name"] = fullPath;
+        o["size"] = (uint32_t)f.size();
+      }
+      f.close();
+      index++;
+      f = root.openNextFile();
     }
-    f.close(); f = root.openNextFile();
+    root.close();
   }
-  root.close();
+
+  return floorHit;
 }
 
 static void handleFiles() {
-  DynamicJsonDocument doc(4096);  // heap, not stack — 4KB static would overflow 8KB task stack
+  JsonDocument doc(psramJsonAllocator());  // heap, not stack — 4KB static would overflow 8KB task stack
   doc["ok"] = sdOk;
   JsonArray arr = doc.createNestedArray("files");
-  if (sdOk) { addDirFiles(arr, "/logs"); addDirFiles(arr, "/uploaded"); }
-  String out; serializeJson(doc, out);
+  bool hasMore   = false;
+  bool truncated = false;
+  if (sdOk) {
+    uint32_t offset = server.hasArg("offset") ? (uint32_t)server.arg("offset").toInt() : 0;
+    uint32_t limit  = server.hasArg("limit")  ? (uint32_t)server.arg("limit").toInt()  : 50;
+    if (limit == 0 || limit > 200) limit = 50;  // sane bounds -- Web UI always asks for 50
+    truncated = collectFilesPage(arr, offset, limit, hasMore);
+  }
+  doc["hasMore"]   = hasMore;
+  doc["truncated"] = truncated;
+  String out; out.reserve(measureJson(doc) + 1); serializeJson(doc, out);
   server.send(200, "application/json", out);
 }
 
@@ -4023,6 +6355,7 @@ static void handleDeleteAll() {
   if (!sdOk) { server.send(500, "application/json", "{\"ok\":false,\"error\":\"SD not available\"}"); return; }
 
   uint32_t deleted = 0;
+  bool truncated = false;
   const char* dirs[] = { "/logs", "/uploaded" };
   for (const char* dir : dirs) {
     digitalWrite(PINS.tft_cs, HIGH);
@@ -4031,9 +6364,29 @@ static void handleDeleteAll() {
     std::vector<String> paths;
     File f = root.openNextFile();
     while (f) {
+      f.setBufferSize(64);  // avoid the 4KB default stdio buffer -- see addDirFiles()
       String p = normalizeSdPath(dir, f.name());
       f.close();
-      if (p.length() > 0) paths.push_back(p);
+      // Skip dot-prefixed housekeeping entries (the .gzscratch gzip scratch
+      // directory, the .upload_state.cfg per-file upload ledger) -- "Delete
+      // All" should only ever touch user wardriving data. Wiping the ledger
+      // here used to be harmless only because every CSV it referenced was
+      // also being deleted in the same pass; the heap-floor circuit breaker
+      // below can stop that pass early, which left any not-yet-deleted CSVs
+      // looking "never uploaded" on the next upload round.
+      if (p.length() > 0 && !isHiddenSdEntry(pathBasename(p))) paths.push_back(p);
+
+      // Same heap-floor circuit breaker as addDirFiles() -- a directory with
+      // enough accumulated files can drain internal heap via this same
+      // listing loop before the delete pass below even starts. Stopping
+      // early here still deletes everything collected so far; the operator
+      // can click "Delete All" again afterward to finish the rest.
+      if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < DIR_LISTING_HEAP_FLOOR) {
+        Serial.printf("[WEB] handleDeleteAll(%s): stopping listing early (heap floor reached)\n", dir);
+        truncated = true;
+        break;
+      }
+
       f = root.openNextFile();
     }
     root.close();
@@ -4044,10 +6397,11 @@ static void handleDeleteAll() {
     }
   }
 
-  DynamicJsonDocument doc(128);
+  JsonDocument doc(psramJsonAllocator());
   doc["ok"] = true;
   doc["deleted"] = deleted;
-  String out; serializeJson(doc, out);
+  doc["truncated"] = truncated;
+  String out; out.reserve(measureJson(doc) + 1); serializeJson(doc, out);
   server.send(200, "application/json", out);
 }
 
@@ -4087,10 +6441,10 @@ static void handleSaveConfig() {
 
 static void handleWigleTest() {
   bool ok = wigleTestToken();
-  DynamicJsonDocument doc(384);
+  JsonDocument doc(psramJsonAllocator());
   doc["ok"] = ok; doc["tokenStatus"] = wigleTokenStatus;
   doc["httpCode"] = wigleLastHttpCode; doc["message"] = uploadLastResult;
-  String out; serializeJson(doc, out);
+  String out; out.reserve(measureJson(doc) + 1); serializeJson(doc, out);
   server.send(ok ? 200 : 400, "application/json", out);
 }
 
@@ -4098,9 +6452,9 @@ static void handleWdgwarsTest() {
   if (WiFi.status() != WL_CONNECTED) { server.send(400,"application/json","{\"ok\":false,\"message\":\"STA WiFi not connected\"}"); return; }
   if (cfg.wdgwarsApiKey.length() < 8)  { server.send(400,"application/json","{\"ok\":false,\"message\":\"No API key configured\"}"); return; }
   bool ok = wdgwarsTestKey();
-  DynamicJsonDocument doc(256);
+  JsonDocument doc(psramJsonAllocator());
   doc["ok"] = ok; doc["message"] = uploadLastResult;
-  String out; serializeJson(doc, out);
+  String out; out.reserve(measureJson(doc) + 1); serializeJson(doc, out);
   server.send(ok ? 200 : 400, "application/json", out);
 }
 
@@ -4109,9 +6463,30 @@ static void handleWdgwarsUploadAll() {
   if (WiFi.status() != WL_CONNECTED) { server.send(400,"text/plain","Not connected"); return; }
   if (cfg.wdgwarsApiKey.length() < 8)  { server.send(400,"text/plain","No API key configured"); return; }
   uint32_t okCount = uploadAllCsvsToWdgwars();
-  DynamicJsonDocument doc(256);
+  JsonDocument doc(psramJsonAllocator());
   doc["ok"]=(okCount>0); doc["uploaded"]=okCount; doc["total"]=uploadTotalFiles; doc["message"]=uploadLastResult;
-  String out; serializeJson(doc, out);
+  String out; out.reserve(measureJson(doc) + 1); serializeJson(doc, out);
+  server.send(200, "application/json", out);
+}
+
+static void handleWardriftTest() {
+  if (WiFi.status() != WL_CONNECTED) { server.send(400,"application/json","{\"ok\":false,\"message\":\"STA WiFi not connected\"}"); return; }
+  if (cfg.wardriftApiKey.length() < 8)  { server.send(400,"application/json","{\"ok\":false,\"message\":\"No API key configured\"}"); return; }
+  bool ok = wardriftTestKey();
+  JsonDocument doc(psramJsonAllocator());
+  doc["ok"] = ok; doc["message"] = uploadLastResult;
+  String out; out.reserve(measureJson(doc) + 1); serializeJson(doc, out);
+  server.send(ok ? 200 : 400, "application/json", out);
+}
+
+static void handleWardriftUploadAll() {
+  if (!sdOk) { server.send(500,"text/plain","SD not available"); return; }
+  if (WiFi.status() != WL_CONNECTED) { server.send(400,"text/plain","Not connected"); return; }
+  if (cfg.wardriftApiKey.length() < 8)  { server.send(400,"text/plain","No API key configured"); return; }
+  uint32_t okCount = uploadAllCsvsToWardrift();
+  JsonDocument doc(psramJsonAllocator());
+  doc["ok"]=(okCount>0); doc["uploaded"]=okCount; doc["total"]=uploadTotalFiles; doc["message"]=uploadLastResult;
+  String out; out.reserve(measureJson(doc) + 1); serializeJson(doc, out);
   server.send(200, "application/json", out);
 }
 
@@ -4124,6 +6499,7 @@ static void handleCleanup() {
     if (root) {
       File f = root.openNextFile();
       while (f) {
+        f.setBufferSize(64);  // avoid the 4KB default stdio buffer -- see addDirFiles()
         String path = normalizeSdPath("/logs", f.name());
         bool isCsv     = path.endsWith(".csv");
         bool isCurrent = (currentCsvPath.length() && path == currentCsvPath);
@@ -4157,12 +6533,17 @@ static void handleReboot() {
 static void handleWigleUploadAll() {
   if (!sdOk) { server.send(500, "text/plain", "SD not available"); return; }
   if (WiFi.status() != WL_CONNECTED) { server.send(400, "text/plain", "Not connected"); return; }
-  uint32_t okCount = uploadAllCsvsToWigle(-1);  // web always uploads all
-  DynamicJsonDocument doc(384);
+  uint32_t okCount = uploadAllPending(-1);  // web always uploads all
+  JsonDocument doc(psramJsonAllocator());
   doc["ok"] = (okCount > 0); doc["uploaded"] = okCount;
   doc["total"] = uploadTotalFiles; doc["message"] = uploadLastResult;
-  String out; serializeJson(doc, out);
+  String out; out.reserve(measureJson(doc) + 1); serializeJson(doc, out);
   server.send(200, "application/json", out);
+}
+
+static String gzScratchPathForOne(const String& basename) {
+  ensureGzScratchDir();
+  return gzScratchPathFor(basename);
 }
 
 static void handleWigleUploadOne() {
@@ -4173,54 +6554,107 @@ static void handleWigleUploadOne() {
   digitalWrite(PINS.tft_cs, HIGH);
   if (!SD.exists(path)) { server.send(404, "text/plain", "Not found"); return; }
 
-  bool hasWigle = cfg.wigleBasicToken.length() >= 8;
-  bool hasWdg   = cfg.wdgwarsApiKey.length()   >= 8;
-  if (!hasWigle && !hasWdg) {
-    server.send(400, "text/plain", "No WiGLE token or WDGoWars API key configured");
+  bool hasWigle    = cfg.wigleBasicToken.length() >= 8;
+  bool hasWdg      = cfg.wdgwarsApiKey.length()   >= 8;
+  bool hasWardrift = cfg.wardriftApiKey.length()  >= 8;
+  if (!hasWigle && !hasWdg && !hasWardrift) {
+    server.send(400, "text/plain", "No WiGLE token, WDGoWars API key, or Wardrift token configured");
     return;
   }
+
+  String basename = pathBasename(path);
+  FileUploadState st = loadUploadState(basename);
 
   uploading = true; uploadPausedScanWasEnabled = scanningEnabled; scanningEnabled = false;
   uploadTotalFiles = 1; uploadDoneFiles = 0; uploadCurrentFile = path;
   ledBlue();
 
-  // Mirrors the batch upload flow (uploadAllCsvsToWigle): try WDGoWars first
-  // (if configured), then WiGLE, and move the file to /uploaded if EITHER
-  // succeeds. Previously this only ever attempted WiGLE, so a file uploaded
-  // via this per-file button never moved out of /logs when only a WDGoWars
-  // API key was configured (no WiGLE token).
+  // Mirrors the combined orchestrator's per-file gzip path (uploadAllPending()):
+  // try whichever services are still pending for this file -- WDGoWars, then
+  // Wardrift, then WiGLE -- skipping any already marked done, and only move
+  // the file to /uploaded/ once every configured service is done.
   wigleLastHttpCode = 0;  // avoid reporting a stale code if WiGLE isn't attempted below
-  bool wdgOk = false;
-  if (hasWdg) {
+  String wdgResult = "Already done", wardriftResult = "Already done", wigleResult = "Already done";
+
+  if (hasWdg && !st.wdgwDone) {
     uploadTargetName = "WDGW UL";
     tftWigleUploadScreen(uploadDoneFiles, uploadTotalFiles, pathBasename(path));
-    wdgOk = uploadFileToWdgwars(path);
+    bool ok;
+    if (cfg.gzipUploads) {
+      String scratch = gzScratchPathForOne(basename);
+      ok = gzipCompressFileToFile(path, scratch) && uploadFileToWdgwars(scratch);
+      SD.remove(scratch);
+    } else {
+      ok = uploadFileToWdgwars(path);
+    }
+    if (ok) { markServiceDone(basename, UploadService::Wdgw); st.wdgwDone = true; }
+    wdgResult = uploadLastResult;
+    if (hasWardrift || hasWigle) delay(1500);  // brief settle between TLS sessions
+  }
+
+  if (hasWardrift && !st.wardriftDone) {
+    uploadTargetName = "Wardrift UL";
+    tftWigleUploadScreen(uploadDoneFiles, uploadTotalFiles, pathBasename(path));
+    // Always sent uncompressed -- Wardrift's /v1/ingest/signals endpoint
+    // does not honor Content-Encoding: gzip (confirmed in the field: a
+    // gzip-compressed body comes back HTTP 400 "file did not contain
+    // supported signal rows", even though the same file succeeds against
+    // WDGoWars, which does support gzip). Ignore cfg.gzipUploads here.
+    bool ok = uploadFileToWardrift(path);
+    if (ok) { markServiceDone(basename, UploadService::Wardrift); st.wardriftDone = true; }
+    wardriftResult = uploadLastResult;
     if (hasWigle) delay(1500);  // brief settle between TLS sessions
   }
-  String wdgResult = uploadLastResult;  // preserve before uploadFileToWigle overwrites it
 
-  bool wigleOk = false;
-  if (hasWigle) {
+  if (hasWigle && !st.wigleDone) {
     uploadTargetName = "WiGLE UL";
     tftWigleUploadScreen(uploadDoneFiles, uploadTotalFiles, pathBasename(path));
-    wigleOk = uploadFileToWigle(path);
+    bool ok;
+    if (cfg.gzipUploads) {
+      String scratch = gzScratchPathForOne(basename);
+      ok = gzipCompressFileToFile(path, scratch) && uploadFileToWigle(scratch);
+      SD.remove(scratch);
+    } else {
+      ok = uploadFileToWigle(path);
+    }
+    if (ok) { markServiceDone(basename, UploadService::Wigle); st.wigleDone = true; }
+    wigleResult = uploadLastResult;
   }
 
   uploadDoneFiles = 1; uploading = false;
   scanningEnabled = uploadPausedScanWasEnabled; uploadCurrentFile = ""; uploadTargetName = "";
   ledOff(); forceStatusFullRedraw();
 
-  bool ok = wigleOk || wdgOk;
-  if (ok) moveToUploaded(path);
-
-  String message = uploadLastResult;
-  if (hasWdg && hasWigle) {
-    message = "WDGW: " + wdgResult + " | WiGLE: " + uploadLastResult;
+  bool ok = allConfiguredServicesDone(st);
+  if (ok) {
+    // See the matching comment in uploadAllPending()'s finalize loop --
+    // only clear the ledger once the move actually succeeds.
+    if (moveToUploaded(path)) clearUploadState(basename);
+    else Serial.printf("[UPLOAD] WARNING: moveToUploaded failed for %s -- file stays in /logs, ledger kept\n", basename.c_str());
   }
 
-  DynamicJsonDocument doc(384);
+  int attempted = (hasWdg ? 1 : 0) + (hasWardrift ? 1 : 0) + (hasWigle ? 1 : 0);
+  String message;
+  if (attempted > 1) {
+    std::vector<String> parts;
+    if (hasWdg)      parts.push_back("WDGW: " + wdgResult);
+    if (hasWardrift) parts.push_back("Wardrift: " + wardriftResult);
+    if (hasWigle)    parts.push_back("WiGLE: " + wigleResult);
+    for (size_t i = 0; i < parts.size(); i++) {
+      if (i) message += " | ";
+      message += parts[i];
+    }
+  } else if (hasWdg) {
+    message = wdgResult;
+  } else if (hasWardrift) {
+    message = wardriftResult;
+  } else {
+    message = wigleResult;
+  }
+
+  JsonDocument doc(psramJsonAllocator());
   doc["ok"] = ok; doc["httpCode"] = wigleLastHttpCode; doc["message"] = message;
-  String out; serializeJson(doc, out);
+  String out; out.reserve(measureJson(doc) + 1); serializeJson(doc, out);
   server.send(ok ? 200 : 500, "application/json", out);
 }
 
@@ -4238,6 +6672,7 @@ static void handleDownloadAll() {
     File root = SD.open(d); if (!root) continue;
     File f = root.openNextFile();
     while (f) {
+      f.setBufferSize(64);  // avoid the 4KB default stdio buffer -- see addDirFiles()
       // Skip subdirectories and non-CSV files
       if (!f.isDirectory()) {
         String p = normalizeSdPath(d, f.name());
@@ -4265,20 +6700,9 @@ static void handleDownloadAll() {
     cl.write((const uint8_t*)"\r\n", 2);
   };
 
-  auto crc32Up = [](uint32_t crc, const uint8_t* b, size_t n) -> uint32_t {
-    static const uint32_t T[16] = {
-      0x00000000,0x1DB71064,0x3B6E20C8,0x26D930AC,
-      0x76DC4190,0x6B6B51F4,0x4DB26158,0x5005713C,
-      0xEDB88320,0xF00F9344,0xD6D6A3E8,0xCB61B38C,
-      0x9B64C2B0,0x86D3D2D4,0xA00AE278,0xBDBDF21C
-    };
-    crc = ~crc;
-    for (size_t i = 0; i < n; i++) {
-      crc = (crc >> 4) ^ T[(crc ^ b[i]) & 0xF];
-      crc = (crc >> 4) ^ T[(crc ^ (b[i] >> 4)) & 0xF];
-    }
-    return ~crc;
-  };
+  // CRC32 (ISO 3309 / gzip polynomial 0xEDB88320) -- shared implementation
+  // defined above, also used by the real-compression upload path.
+  auto crc32Up = gzipCrc32Update;
 
   const uint8_t gzHdr[10] = {
     0x1f, 0x8b, 0x08, 0x00,
@@ -4330,6 +6754,1374 @@ static void handleDownloadAll() {
   cl.write((const uint8_t*)"0\r\n\r\n", 5);
 }
 
+// ================================================================
+//  Mesh Nodes (Core-pushed OTA to connected nodes) -- Web UI endpoints
+// ================================================================
+static const char* meshBoardTypeLabel(uint8_t bt) {
+  switch (bt) {
+    case PIGLET_BOARD_NODE:    return "PigletNode";
+    case PIGLET_BOARD_XIAO:    return "Piglet";
+    case PIGLET_BOARD_TDONGLE: return "TDongleC5_Piglet";
+    default:                   return "Unknown";
+  }
+}
+
+static void handleMeshNodes() {
+  JsonDocument doc(psramJsonAllocator());
+  doc["coreActive"] = meshCoreActive;
+
+  JsonArray arr = doc.createNestedArray("nodes");
+  if (meshCoreActive) {
+    uint32_t now = millis();
+    for (uint8_t i = 0; i < CORE_MAX_NODES; i++) {
+      if (!coreNodes[i].active) continue;
+      JsonObject o = arr.createNestedObject();
+      char macStr[18];
+      snprintf(macStr, sizeof(macStr), "%02X:%02X:%02X:%02X:%02X:%02X",
+               coreNodes[i].mac[0], coreNodes[i].mac[1], coreNodes[i].mac[2],
+               coreNodes[i].mac[3], coreNodes[i].mac[4], coreNodes[i].mac[5]);
+      o["idx"]           = i;
+      o["mac"]           = macStr;
+      o["boardType"]     = coreNodes[i].boardType;
+      o["board"]         = meshBoardTypeLabel(coreNodes[i].boardType);
+      o["isPiglet"]      = coreNodes[i].isPiglet;
+      o["isBiscuit"]     = coreNodes[i].isBiscuit;
+      o["recordsRx"]     = coreNodes[i].recordsRx;
+      o["lastSeenMsAgo"] = now - coreNodes[i].lastHbMs;
+    }
+  }
+
+  CoreOtaStatus st = coreOtaStatus();
+  JsonObject ota = doc.createNestedObject("ota");
+  ota["phase"]      = (int)st.phase;
+  ota["nodeIdx"]    = st.nodeIdx;
+  ota["sentBytes"]  = st.sentBytes;
+  ota["totalBytes"] = st.totalBytes;
+  ota["msg"]        = st.msg;
+  ota["loadMsg"]    = st.loadMsg;
+
+  String out;
+  out.reserve(measureJson(doc) + 1);
+  serializeJson(doc, out);
+  server.send(200, "application/json", out);
+}
+
+static void handleMeshOtaStart() {
+  if (!meshCoreActive) { server.send(400, "text/plain", "Not in Core mode"); return; }
+  if (!server.hasArg("idx")) { server.send(400, "text/plain", "Missing idx"); return; }
+
+  uint8_t idx = (uint8_t)server.arg("idx").toInt();
+  bool ok = coreOtaStart(idx);
+  CoreOtaStatus st = coreOtaStatus();
+
+  JsonDocument doc(psramJsonAllocator());
+  doc["ok"]  = ok;
+  doc["msg"] = st.msg;
+
+  String out;
+  out.reserve(measureJson(doc) + 1);
+  serializeJson(doc, out);
+  server.send(ok ? 200 : 400, "application/json", out);
+}
+
+static void handleMeshOtaCancel() {
+  coreOtaAbort();
+  server.send(200, "text/plain", "OK");
+}
+
+// ================================================================
+//  Firmware Update (self-update from GitHub Releases)
+//  Checks https://api.github.com/repos/drdray1/piglet/releases/latest for
+//  a newer FIRMWARE_VERSION and, on a Web UI button click, downloads and
+//  flashes this board's own release asset via Update.h. The other two
+//  boards' assets are staged into /Firmware/ on the SD card in the same
+//  pass, so the mesh Core-push OTA engine above can push them to connected
+//  nodes without the operator ever touching an SD card.
+// ================================================================
+// Minimal pull-based de-chunking Stream wrapper for HTTP chunked
+// transfer-encoding. GitHub's release API response (currently 34KB+ for
+// this repo, and only growing as more assets/changelog accumulate) is
+// served chunked (no Content-Length). http.getStream()/getStreamPtr()
+// exposes the RAW connection -- chunk-size framing bytes are only
+// stripped by HTTPClient's own body readers (getString()/writeToStream()),
+// so parsing the raw stream directly would corrupt the JSON. Buffering the
+// de-chunked body into one String first (via writeToStream()) was tried,
+// but a single-digit-KB reserve() guess was hugely undersized against the
+// real 34KB+ response -- String's grow-by-doubling then needs several large
+// reallocations (8KB->16KB->32KB->~34KB+), each momentarily holding both
+// the old and new buffer alive at once, on top of the TLS session's own
+// buffers, against this device's much smaller (~80KB) free-heap budget.
+// That was fragmenting/exhausting the heap badly enough to crash shortly
+// afterward, regardless of how large the reserve() guess was bumped to.
+// This wrapper performs the same de-chunking HTTPClient::writeToStream()
+// does internally, but pull-based so ArduinoJson parses the response as it
+// arrives -- peak memory stays a few hundred bytes (ArduinoJson's own
+// parsing state) no matter how large the raw response is.
+class ChunkedReader : public Stream {
+public:
+  explicit ChunkedReader(WiFiClient* client) : _client(client) {}
+
+  int available() override {
+    fillChunk();
+    return (int)_remaining;
+  }
+  int read() override {
+    fillChunk();
+    if (_remaining == 0) return -1;
+    // ArduinoJson's Stream reader explicitly avoids calling read() directly
+    // because the bare, non-blocking _client->read() can return -1 the
+    // instant a TLS record hasn't finished arriving/decrypting yet. Called
+    // from Stream::timedRead()'s own retry loop (which has no yield()), a
+    // bare read() here busy-spins and can starve the WiFi/lwIP task on this
+    // single-core chip until the 1 s default Stream timeout gives up mid-
+    // document -- producing a spurious "IncompleteInput" parse failure well
+    // before the real end of a 34KB+ response. readBytes() uses the
+    // underlying client's own proven blocking-with-timeout implementation
+    // (the same one used successfully everywhere else in this codebase),
+    // so it waits for a byte instead of giving up immediately.
+    uint8_t b;
+    if (_client->readBytes(&b, 1) != 1) return -1;
+    _remaining--;
+    _totalRead++;
+    return b;
+  }
+  int peek() override {
+    fillChunk();
+    if (_remaining == 0) return -1;
+    return _client->peek();
+  }
+  void flush() override {}
+  size_t write(uint8_t) override { return 0; }  // write side unused
+
+private:
+  WiFiClient* _client;
+  size_t      _remaining = 0;
+  bool        _done      = false;
+  bool        _first     = true;
+  size_t      _totalRead = 0;  // bytes delivered via read() so far -- diagnostics only
+
+  void fillChunk() {
+    while (_remaining == 0 && !_done) {
+      if (!_first) {
+        // Consume the trailing CRLF after the previous chunk's data.
+        char trail[2];
+        int n = _client->readBytes(trail, 2);
+        if (n != 2) {
+          // A genuine end-of-stream is always a "0" chunk-size line (handled
+          // below), never a short/aborted trailing-CRLF read. If this ever
+          // fires, the underlying TLS/TCP read stalled or the connection
+          // was cut mid-stream -- surfaced here (byte offset + bytes
+          // actually read) since this exact spot is suspected of causing
+          // the recurring "IncompleteInput" parse failures on GitHub's
+          // 34KB+ chunked release-API response.
+          Serial.printf("[FWUPD] ChunkedReader: short trailing-CRLF read (%d/2 bytes) after %u bytes -- ending stream early\n",
+                        n, (unsigned)_totalRead);
+          _done = true;
+          return;
+        }
+      }
+      _first = false;
+      String line = _client->readStringUntil('\n');
+      line.trim();
+      long sz = strtol(line.c_str(), nullptr, 16);
+      if (sz <= 0) { _done = true; return; }
+      _remaining = (size_t)sz;
+    }
+  }
+};
+
+// Same blocking-read rationale as ChunkedReader above, for the other response
+// shape this endpoint can return: a plain Content-Length body instead of
+// chunked transfer-encoding (confirmed seen in practice -- getSize() > 0).
+// Without this, deserializeJson(doc, *http.getStreamPtr(), ...) falls back to
+// ArduinoJson's default Stream handling, which calls the bare, non-blocking
+// read() directly and can hit the same spurious IncompleteInput failure
+// ChunkedReader was built to avoid.
+class SizedReader : public Stream {
+public:
+  SizedReader(WiFiClient* client, size_t totalLen) : _client(client), _remaining(totalLen) {}
+
+  int available() override { return (int)_remaining; }
+  int read() override {
+    if (_remaining == 0) return -1;
+    uint8_t b;
+    if (_client->readBytes(&b, 1) != 1) return -1;
+    _remaining--;
+    return b;
+  }
+  int peek() override {
+    if (_remaining == 0) return -1;
+    return _client->peek();
+  }
+  void flush() override {}
+  size_t write(uint8_t) override { return 0; }
+
+private:
+  WiFiClient* _client;
+  size_t      _remaining;
+};
+
+static const char* FW_OWN_ASSET = "TDongleC5_Piglet.ota.bin";
+static const char* FW_OTHER_ASSETS[] = { "Piglet.ota.bin", "PigletNode.ota.bin" };
+static const int   FW_OTHER_ASSET_COUNT = 2;
+static const int   FW_NODE_ASSET_IDX = 1;  // index of "PigletNode.ota.bin" within FW_OTHER_ASSETS[]
+
+static const char* GITHUB_API_HOST = "api.github.com";
+static const char* GITHUB_API_PATH = "/repos/drdray1/piglet/releases/latest";
+
+// fwUpdateChecked/fwUpdateAvailable/fwAvailableVersion/fwReleaseNotes/
+// fwCheckError/fwDownloading/fwDownloaded/fwDownloadStage/fwDownloadedBytes/
+// fwDownloadTotalBytes/fwDownloadError/fwInstalling/fwInstallError are
+// declared earlier in the file (Firmware Update State section, near the
+// other top-level status globals) so updateTFT()/pollButton() can reference
+// them -- see the comment there for why.
+// fwCheckError in particular: deliberately left populated (not blanked) on
+// a failed recheck -- fwUpdateAvailable/fwAvailableVersion stay at their
+// last known-good values on failure, so a transient failed recheck can't
+// make a previously-detected update disappear from the Web UI.
+
+static String fwLog = "";
+static const size_t FW_LOG_MAX = 2048;  // capped buffer -- oldest whole lines trimmed from the front
+
+static bool     fwStagingNode = false;
+static String   fwStageNodeError = "";
+
+static String fwOwnAssetUrl;
+static String fwOtherAssetUrls[FW_OTHER_ASSET_COUNT];
+
+// printf-style: both Serial.printf()s and appends an elapsed-seconds-
+// prefixed line to the capped fwLog buffer the Web UI's download/install
+// modal polls. Oldest whole lines are dropped once the buffer exceeds
+// FW_LOG_MAX, so a long-running transfer can't grow this unbounded.
+static void fwLogAppend(const char* fmt, ...) {
+  char msg[160];
+  va_list args;
+  va_start(args, fmt);
+  vsnprintf(msg, sizeof(msg), fmt, args);
+  va_end(args);
+  Serial.printf("[FWUPD] %s\n", msg);
+
+  char line[180];
+  snprintf(line, sizeof(line), "[%lus] %s\n", (unsigned long)(millis() / 1000), msg);
+  fwLog += line;
+  if (fwLog.length() > FW_LOG_MAX) {
+    int cut = (int)(fwLog.length() - FW_LOG_MAX);
+    int nl = fwLog.indexOf('\n', cut);
+    fwLog = (nl >= 0) ? fwLog.substring(nl + 1) : "";
+  }
+}
+
+// Parses "vMAJOR.MINOR" (or "MAJOR.MINOR", with/without a leading 'v') into
+// a comparable (major, minor) pair -- numeric, not lexical, so e.g. "v2.9"
+// correctly compares as older than "v2.10".
+static void fwParseVersion(const String& verIn, int& major, int& minor) {
+  String v = verIn;
+  v.trim();
+  if (v.length() && (v[0] == 'v' || v[0] == 'V')) v = v.substring(1);
+  int dot = v.indexOf('.');
+  if (dot < 0) { major = v.toInt(); minor = 0; }
+  else { major = v.substring(0, dot).toInt(); minor = v.substring(dot + 1).toInt(); }
+}
+
+static bool fwIsNewer(const String& latest, const String& current) {
+  int lMaj, lMin, cMaj, cMin;
+  fwParseVersion(latest, lMaj, lMin);
+  fwParseVersion(current, cMaj, cMin);
+  if (lMaj != cMaj) return lMaj > cMaj;
+  return lMin > cMin;
+}
+
+// Logs free/largest-contiguous MALLOC_CAP_DMA heap -- the narrow pool the
+// hardware AES/DMA driver allocates its (small) per-TLS-session descriptors
+// from, separate from (and a subset of) general MALLOC_CAP_INTERNAL free
+// heap. General free heap/largest-block can look perfectly healthy while
+// this specific pool is exhausted/fragmented -- that mismatch is exactly
+// the "esp-aes: Failed to allocate memory" / "SSL - Memory allocation
+// failed" signature seen on Web UI-triggered Check-for-Update calls after a
+// long uptime with a lot of prior TLS churn (boot upload storm, other
+// button clicks). Same pattern as logDmaHeap() used elsewhere in this file.
+static void fwLogDmaHeap(const char* tag) {
+  Serial.printf("[FWUPD] %s: dmaFree=%u dmaLargest=%u\n", tag,
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
+}
+
+// Note: deliberately does NOT reset fwUpdateAvailable/fwAvailableVersion/
+// fwReleaseNotes/fwOwnAssetUrl/fwOtherAssetUrls up front. A Web UI-triggered
+// recheck can fail (e.g. transient DMA-pool exhaustion, see fwLogDmaHeap()
+// below) after a prior check -- boot-time or manual -- already found a real
+// update; blanking those fields before knowing whether this attempt will
+// succeed made a failed recheck erase a previously-detected update from the
+// Web UI, which read as "GitHub not reporting the correct version". Those
+// fields are now only overwritten once a complete, valid GitHub response is
+// in hand (see the bottom of this function). Every failure path below just
+// records fwCheckError and returns, leaving prior state untouched.
+static void fwCheckForUpdate() {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("[FWUPD] Skipped check (no STA WiFi)");
+    fwCheckError    = "STA WiFi not connected";
+    fwUpdateChecked = true;
+    return;
+  }
+
+  Serial.println("[FWUPD] Checking GitHub for a newer release...");
+  fwLogDmaHeap("Pre-check");
+  fwCheckError = "";
+
+  // Web UI-triggered calls can follow a long run of other TLS-heavy activity
+  // (boot upload storm, other Check-for-Update/test-key clicks) that left
+  // the narrow AES/DMA-descriptor pool fragmented. Closing a TLS session's
+  // sockets/buffers doesn't always return them to that pool synchronously --
+  // some of that cleanup is posted to and processed by the WiFi/lwIP task.
+  // A short yield()+delay() here can't defragment the heap (this platform's
+  // allocator has no compaction), but it does give that deferred cleanup a
+  // chance to actually run and release blocks back to the pool before this
+  // attempt races a measurement/allocation against it.
+  yield();
+  delay(100);
+
+  JsonDocument filter(psramJsonAllocator());
+  filter["tag_name"] = true;
+  filter["body"]     = true;
+  JsonObject assetFilter = filter["assets"].add<JsonObject>();
+  assetFilter["name"] = true;
+  assetFilter["browser_download_url"] = true;
+
+  // Retry the WHOLE connect+GET+parse sequence, not just the connect --
+  // unlike the upload paths' connect-only retries, this response is held
+  // open over a multi-second TLS session (34KB+), so it's also vulnerable
+  // to a transient esp-aes/DMA-pool hiccup mid-transfer rather than just at
+  // connect time: a clean 200 response that then truncates partway through
+  // the body (IncompleteInput), not a parsing bug. This is most likely to
+  // bite via the Web UI's "Check for Update" button (as opposed to the
+  // identical call at boot, the very first TLS operation since reset with a
+  // fully rested DMA pool) because by then the page's own recurring status-
+  // poll fetches (status.json/update/status/mesh endpoints) have been
+  // competing for the same narrow pool -- confirmed by instrumented testing:
+  // dmaLargest sat at an identical, depressed value across all 3 attempts of
+  // a failing check, then recovered within a few seconds once loop() (and
+  // therefore server.handleClient()) ran freely again. See the dmaFailure
+  // fail-fast branch below for why retrying a DMA allocation failure
+  // in-place doesn't help and is handled differently from other failures.
+  JsonDocument doc(psramJsonAllocator());
+  bool gotValidDoc = false;
+
+  for (int attempt = 1; attempt <= 3 && !gotValidDoc; attempt++) {
+    WiFiClientSecure client;
+    client.setInsecure();
+    // HTTPClient::setTimeout() only forwards to the underlying client if
+    // already connected() -- harmless here since it's called pre-connect,
+    // but means it never actually reaches `client`. Set it directly too,
+    // since ChunkedReader's per-byte reads below rely on this client's own
+    // configured timeout to wait properly instead of giving up too soon.
+    client.setTimeout(10000);
+    HTTPClient http;
+    http.setTimeout(10000);
+    if (!http.begin(client, String("https://") + GITHUB_API_HOST + GITHUB_API_PATH)) {
+      Serial.printf("[FWUPD] HTTP begin failed (attempt %d/3)\n", attempt);
+      if (attempt < 3) { delay(500); yield(); continue; }
+      fwCheckError    = "Could not start HTTPS connection";
+      fwUpdateChecked = true;
+      return;
+    }
+    http.addHeader("User-Agent", "Piglet-Firmware");
+    http.addHeader("Accept", "application/vnd.github+json");
+
+    int code = http.GET();
+    if (code != HTTP_CODE_OK) {
+      // A negative code (e.g. -1 = HTTPC_ERROR_CONNECTION_REFUSED) means the
+      // TLS/TCP connection itself never completed -- no HTTP response was
+      // ever received, so this is NOT the firmware concluding "no update
+      // available". client.lastError() surfaces the actual mbedTLS/socket
+      // failure (DNS, handshake, timeout, etc.) instead of just the bare,
+      // uninformative HTTPClient error code.
+      bool dmaFailure = false;
+      if (code < 0) {
+        char errBuf[100];
+        int sslErr = client.lastError(errBuf, sizeof(errBuf));
+        Serial.printf("[FWUPD] GitHub API returned HTTP %d (TLS error %d: %s) -- attempt %d/3\n", code, sslErr, errBuf, attempt);
+        // -32512 (MBEDTLS_ERR_SSL_ALLOC_FAILED) and esp-aes's own "Failed to
+        // allocate memory" both stem from the same DMA-pool pressure.
+        // Flagged here so the fail-fast branch below can skip retrying it.
+        dmaFailure = (sslErr == -32512);
+        fwLogDmaHeap("Check connect fail");
+      } else {
+        Serial.printf("[FWUPD] GitHub API returned HTTP %d -- attempt %d/3\n", code, attempt);
+      }
+      http.end();
+      if (dmaFailure) {
+        // Retrying in place doesn't help: the narrow DMA pool is depressed
+        // by OTHER connections (the Web UI's own polling loops), not a
+        // momentary hiccup that clears itself within this handler's own
+        // retry delay -- instrumented testing showed dmaLargest identical
+        // across all 3 attempts of a failing check. Worse, every attempt
+        // spent here is time server.handleClient() isn't running, letting
+        // those other connections' pending data pile up instead of
+        // draining. Fail fast so loop() gets control back sooner and the
+        // pool can recover the way it's observed to -- the Web UI already
+        // preserves the last known update status, so pressing the button
+        // again a few seconds later is harmless.
+        fwCheckError    = "Low memory (TLS alloc failed) -- wait a few seconds and try again";
+        fwUpdateChecked = true;
+        return;
+      }
+      if (attempt < 3) { delay(500); yield(); continue; }
+      fwCheckError    = "GitHub connection failed";
+      fwUpdateChecked = true;
+      return;
+    }
+
+    // See ChunkedReader's comment above for why this parses the response
+    // through a blocking-read wrapper instead of buffering it whole or
+    // handing ArduinoJson the raw stream directly. GitHub's release API
+    // response has been observed both chunked (getSize() <= 0) and with a
+    // real Content-Length (getSize() > 0) -- SizedReader covers the latter
+    // case with the same readBytes()-based blocking reads ChunkedReader uses.
+    doc.clear();
+    DeserializationError err;
+    int bodySize = http.getSize();
+    Serial.printf("[FWUPD] Response getSize()=%d -- parsing via %s path (attempt %d/3)\n",
+                  bodySize, (bodySize > 0) ? "sized" : "chunked", attempt);
+    if (bodySize > 0) {
+      SizedReader reader(http.getStreamPtr(), (size_t)bodySize);
+      err = deserializeJson(doc, reader, DeserializationOption::Filter(filter));
+    } else {
+      ChunkedReader reader(http.getStreamPtr());
+      err = deserializeJson(doc, reader, DeserializationOption::Filter(filter));
+    }
+    http.end();
+
+    if (err) {
+      Serial.printf("[FWUPD] JSON parse failed: %s -- attempt %d/3\n", err.c_str(), attempt);
+      if (attempt < 3) { delay(500); yield(); continue; }
+      fwCheckError    = "Failed to parse GitHub response";
+      fwUpdateChecked = true;
+      return;
+    }
+
+    gotValidDoc = true;
+  }
+
+  String tag = doc["tag_name"] | "";
+  if (tag.length() == 0) {
+    Serial.println("[FWUPD] No tag_name in response");
+    fwCheckError    = "GitHub response missing tag_name";
+    fwUpdateChecked = true;
+    return;
+  }
+
+  // A complete, valid response is in hand -- safe to replace the published
+  // state now. Resolve every asset's download URL unconditionally -- even
+  // when this board is already on the latest release (!fwIsNewer() below).
+  // "Store Piglet Node Firmware" (Web UI) needs the PigletNode asset URL
+  // whether or not this board itself needs an update, so bailing out early
+  // here (as this used to do) would leave fwOtherAssetUrls[] empty and
+  // break that button on an up-to-date board.
+  fwOwnAssetUrl = "";
+  for (int i = 0; i < FW_OTHER_ASSET_COUNT; i++) fwOtherAssetUrls[i] = "";
+  for (JsonObject asset : doc["assets"].as<JsonArray>()) {
+    String name = asset["name"] | "";
+    String url  = asset["browser_download_url"] | "";
+    if (name == FW_OWN_ASSET) fwOwnAssetUrl = url;
+    for (int i = 0; i < FW_OTHER_ASSET_COUNT; i++) {
+      if (name == FW_OTHER_ASSETS[i]) fwOtherAssetUrls[i] = url;
+    }
+  }
+  String notes = doc["body"] | "";
+  fwReleaseNotes = notes.substring(0, 300);
+
+  if (!fwIsNewer(tag, FIRMWARE_VERSION)) {
+    Serial.printf("[FWUPD] Up to date (latest=%s, current=%s)\n", tag.c_str(), FIRMWARE_VERSION);
+    fwAvailableVersion = tag;  // still useful to show "Latest Available" even when not newer
+    fwUpdateAvailable  = false;
+    fwUpdateChecked    = true;
+    return;
+  }
+
+  if (fwOwnAssetUrl.length() == 0) {
+    Serial.println("[FWUPD] Newer release found but no matching asset for this board");
+    fwAvailableVersion = tag;
+    fwUpdateAvailable  = false;
+    fwUpdateChecked    = true;
+    return;
+  }
+
+  fwAvailableVersion = tag;
+  fwUpdateAvailable  = true;
+  fwUpdateChecked    = true;
+  Serial.printf("[FWUPD] Update available: %s -> %s\n", FIRMWARE_VERSION, fwAvailableVersion.c_str());
+}
+
+// ================================================================
+//  Non-blocking download: this board's own release asset -> SD card
+//  Driven one bounded step at a time by fwDownloadTick(), called every
+//  loop() iteration, so server.handleClient() keeps servicing the Web UI's
+//  status-poll requests throughout a multi-megabyte transfer (mirrors the
+//  coreOtaTick() mesh-push state machine above). The connect step (TLS
+//  handshake + headers) still happens synchronously within a single tick
+//  call -- only the body transfer is sliced across ticks.
+// ================================================================
+enum class FwDlPhase : uint8_t { Idle, Preparing, Connecting, Downloading, RetryWait };
+
+static struct {
+  FwDlPhase         phase          = FwDlPhase::Idle;
+  WiFiClientSecure*  client        = nullptr;
+  HTTPClient*        http          = nullptr;
+  File               file;
+  String             destPath;
+  int                total         = 0;
+  int                remaining     = 0;
+  int                connectAttempt = 0;
+  int                lastLoggedPct = 0;
+  uint32_t           lastDataMs    = 0;
+  uint32_t           prepStartMs   = 0;
+  uint32_t           prepLastLogMs = 0;
+  uint8_t            sessionAttempt = 0;  // whole-session (Preparing->...->fail) retry count
+  uint32_t           retryAtMs      = 0;
+} fwDl;
+
+static const uint32_t FW_DL_STALL_MS = 20000;  // no body bytes at all for this long -> give up
+static const int      FW_DL_CONNECT_MAX_ATTEMPTS = 3;
+
+// Preparing-phase budget: loop() already stops scanning and WDGWars polling
+// the instant fwDownloading goes true (see loop() below), but an async scan
+// already in flight, or deferred lwIP/mbedTLS cleanup from a just-finished
+// Check-for-Update call, both take a moment to actually release their
+// memory back to the DMA pool. Rather than race that cleanup the way a
+// direct-to-Connecting start used to, wait it out first: a mandatory
+// minimum settle so background work has time to actually wind down, then
+// keep polling (up to a hard cap, so a boot session where the pool truly
+// never recovers doesn't hang forever) before proceeding regardless.
+// Field testing showed dmaLargest climbing steadily well past the old 8 s
+// cap -- 25588 -> 36852 -> 38900 bytes over 8 s and still rising, just shy
+// of FW_DL_DMA_HEALTHY_THRESHOLD -- so the old cap was giving up right
+// before the pool would have cleared the threshold. 30 s gives that slow
+// deferred cleanup much more room to finish.
+static const uint32_t FW_DL_PREP_MIN_MS = 3000;
+static const uint32_t FW_DL_PREP_MAX_MS = 30000;
+
+// Below this MALLOC_CAP_DMA largest-free-block reading, a failed connect to
+// this download target is treated as resource-constrained rather than a
+// plain network hiccup. Chosen from instrumented testing: a pristine,
+// never-used-this-boot pool starts above 60000, but the very first TLS
+// connection of a boot session appears to permanently retain some
+// mbedTLS/esp-aes session-level allocation afterward -- every reading taken
+// for the rest of that boot session has topped out at ~34804-36852, no
+// matter how long the device sits idle. This download target has never
+// succeeded even starting from that ~36852 "recovered" ceiling, so anything
+// below this threshold is presumed insufficient for its particular TLS
+// handshake (a larger cert chain than the lightweight GitHub API check,
+// via the objects.githubusercontent.com redirect).
+static const uint32_t FW_DL_DMA_HEALTHY_THRESHOLD = 40000;
+
+// Whole-session auto-retry budget: this flow is driven from the TFT/button
+// (or a Web UI modal the operator may not be watching), so nobody is
+// necessarily there to notice a failure and manually click/press "try
+// again". Rather than strand the screen on a dead error, keep retrying the
+// entire Preparing->Connecting sequence on its own -- the DMA pool has been
+// observed to vary by several KB over tens of seconds (not just monotonic
+// recovery), so a later attempt genuinely has a different chance than the
+// one that just failed. Capped so a truly persistent problem (no WiFi, SD
+// gone, GitHub down) eventually gives up instead of looping forever.
+static const uint32_t FW_DL_SESSION_RETRY_DELAY_MS = 8000;
+static const uint8_t  FW_DL_SESSION_RETRY_MAX      = 12;
+
+static void fwDownloadCleanup() {
+  if (fwDl.file) fwDl.file.close();
+  if (fwDl.http) { fwDl.http->end(); delete fwDl.http; fwDl.http = nullptr; }
+  if (fwDl.client) { delete fwDl.client; fwDl.client = nullptr; }
+}
+
+static void fwDownloadFail(const String& err) {
+  fwLogAppend("ERROR: %s", err.c_str());
+  fwDownloadCleanup();
+  if (sdOk && fwDl.destPath.length() && SD.exists(fwDl.destPath)) SD.remove(fwDl.destPath);
+  fwDownloadError = err;
+
+  fwDl.sessionAttempt++;
+  if (fwDl.sessionAttempt < FW_DL_SESSION_RETRY_MAX) {
+    // fwDownloading stays true throughout the wait -- the TFT "Updating"
+    // screen and any open Web UI modal keep showing live status instead of
+    // reverting to "press button to download" and silently waiting for a
+    // manual retry that may never come.
+    fwDownloadStage = "Failed -- retrying...";
+    fwDl.retryAtMs  = millis() + FW_DL_SESSION_RETRY_DELAY_MS;
+    fwDl.prepLastLogMs = 0;  // force an immediate countdown update on the next tick
+    fwDl.phase      = FwDlPhase::RetryWait;
+    fwLogAppend("Retrying in %lus (session attempt %d/%d)",
+                (unsigned long)(FW_DL_SESSION_RETRY_DELAY_MS / 1000),
+                (int)fwDl.sessionAttempt + 1, FW_DL_SESSION_RETRY_MAX);
+    return;
+  }
+
+  fwDownloadStage = "Failed";
+  fwDownloading   = false;
+  fwDownloaded    = false;
+  fwDl.phase      = FwDlPhase::Idle;
+  fwLogAppend("Giving up after %d attempts -- press the download button/control again to retry", FW_DL_SESSION_RETRY_MAX);
+}
+
+static void fwDownloadStart() {
+  if (fwDownloading) return;
+  if (!fwUpdateAvailable || fwOwnAssetUrl.length() == 0) {
+    fwDownloadError = "No update available";
+    return;
+  }
+  if (WiFi.status() != WL_CONNECTED) {
+    fwDownloadError = "STA WiFi not connected";
+    return;
+  }
+  if (!sdOk) {
+    fwDownloadError = "SD not available";
+    return;
+  }
+
+  fwLog                = "";
+  fwDownloadError      = "";
+  fwDownloadedBytes    = 0;
+  fwDownloadTotalBytes = 0;
+  fwDownloaded         = false;
+  fwDownloadStage      = "Pausing background tasks...";
+  fwDl.destPath        = String("/Firmware/") + FW_OWN_ASSET;
+  fwDl.connectAttempt  = 0;
+  fwDl.sessionAttempt  = 0;
+  fwDl.prepStartMs     = millis();
+  fwDl.prepLastLogMs   = 0;
+  fwDl.phase           = FwDlPhase::Preparing;
+  fwDownloading        = true;
+  fwLogAppend("Starting download of %s -- pausing scanning and background jobs first", FW_OWN_ASSET);
+}
+
+static void fwDownloadCancel() {
+  if (!fwDownloading) return;
+  fwLogAppend("Download cancelled by user");
+  fwDownloadCleanup();
+  if (sdOk && fwDl.destPath.length() && SD.exists(fwDl.destPath)) SD.remove(fwDl.destPath);
+  fwDownloadStage = "Cancelled";
+  fwDownloadError = "";
+  fwDownloading   = false;
+  fwDownloaded    = false;
+  fwDl.phase      = FwDlPhase::Idle;
+}
+
+// ---- Dedicated reboot-into-download-mode ----
+// fwCheckForUpdate()'s own TLS call to the GitHub API permanently degrades
+// this boot's MALLOC_CAP_DMA heap pool the moment it runs, so any download
+// attempted later *in the same boot* always inherits that already-degraded
+// pool, no matter how long after boot it runs. The only way to give the
+// download a genuinely fresh pool is to make it the first TLS operation of
+// a *different* boot. The status page's button press saves the already-
+// resolved asset URL/version here and reboots instead of downloading
+// in-session; a dedicated boot-time check (see setup()'s
+// runFirmwareUpdateBootMode()) resumes it before anything else touches TLS.
+// Kept at SD root, not inside /Firmware/, so it's never confused with a
+// staged release-asset binary.
+static const char* FW_PENDING_DL_PATH = "/otapending.cfg";
+
+static bool fwHasPendingDownload() {
+  return sdOk && SD.exists(FW_PENDING_DL_PATH);
+}
+
+static void fwSavePendingDownload() {
+  if (!sdOk || fwOwnAssetUrl.length() == 0) return;
+  if (SD.exists(FW_PENDING_DL_PATH)) SD.remove(FW_PENDING_DL_PATH);
+  File f = SD.open(FW_PENDING_DL_PATH, FILE_WRITE);
+  if (!f) return;
+  f.print("url="); f.println(fwOwnAssetUrl);
+  f.print("ver="); f.println(fwAvailableVersion);
+  f.flush();
+  f.close();
+}
+
+static void fwClearPendingDownload() {
+  if (sdOk && SD.exists(FW_PENDING_DL_PATH)) SD.remove(FW_PENDING_DL_PATH);
+}
+
+static bool fwResumePendingDownload() {
+  if (!sdOk || !SD.exists(FW_PENDING_DL_PATH)) return false;
+
+  File f = SD.open(FW_PENDING_DL_PATH, FILE_READ);
+  if (!f) return false;
+
+  String url, ver;
+  while (f.available()) {
+    String line = f.readStringUntil('\n');
+    line.trim();
+    if (line.startsWith("url=")) url = line.substring(4);
+    else if (line.startsWith("ver=")) ver = line.substring(4);
+  }
+  f.close();
+
+  if (url.length() == 0) return false;
+
+  fwOwnAssetUrl      = url;
+  fwAvailableVersion = ver;
+  fwUpdateAvailable  = true;
+  fwDownloadStart();
+  return fwDownloading;
+}
+
+// Deletes every file in /Firmware/ on the SD card -- this board's own
+// downloaded-but-not-yet-installed image, plus anything staged for the mesh
+// Core-push engine. Lets the operator clear out a stuck/partial download (or
+// just reclaim SD space) without needing to pull the card. Refuses while a
+// download or install is actively using that directory so a file can't be
+// yanked out from under an in-flight write/flash.
+static bool fwClearFirmwareFolder() {
+  if (fwDownloading || fwInstalling) return false;
+  if (!sdOk) return false;
+
+  File dir = SD.open("/Firmware");
+  if (!dir) return true;              // directory doesn't exist -- nothing to clear
+  if (!dir.isDirectory()) { dir.close(); return true; }
+
+  uint32_t removed = 0;
+  File f = dir.openNextFile();
+  while (f) {
+    bool   isDir = f.isDirectory();
+    String path  = normalizeSdPath("/Firmware", f.name());
+    f.close();
+    if (!isDir && SD.remove(path)) removed++;
+    f = dir.openNextFile();
+  }
+  dir.close();
+
+  fwDownloaded         = false;
+  fwDownloadedBytes    = 0;
+  fwDownloadTotalBytes = 0;
+  fwDownloadStage      = "";
+  fwLogAppend("Cleared %u staged firmware file(s) from /Firmware", (unsigned)removed);
+  return true;
+}
+
+static void fwDownloadTick() {
+  if (!fwDownloading) return;
+
+  switch (fwDl.phase) {
+    case FwDlPhase::RetryWait: {
+      // Holding pattern after a failed whole-session attempt -- see
+      // fwDownloadFail() for why this auto-retries instead of stopping.
+      // Updates the visible countdown at most once a second.
+      uint32_t nowMs = millis();
+      uint32_t remainMs = (nowMs < fwDl.retryAtMs) ? (fwDl.retryAtMs - nowMs) : 0;
+      if (fwDl.prepLastLogMs == 0 || nowMs - fwDl.prepLastLogMs >= 1000) {
+        fwDl.prepLastLogMs = nowMs;
+        fwDownloadStage = "Failed -- retrying in " + String((remainMs + 999) / 1000) + "s...";
+      }
+      if (nowMs >= fwDl.retryAtMs) {
+        fwLogAppend("Retrying now (session attempt %d/%d)...", (int)fwDl.sessionAttempt + 1, FW_DL_SESSION_RETRY_MAX);
+        fwDl.connectAttempt = 0;
+        fwDl.prepStartMs    = millis();
+        fwDl.prepLastLogMs  = 0;
+        fwDownloadStage     = "Pausing background tasks...";
+        fwDl.phase          = FwDlPhase::Preparing;
+      }
+      break;
+    }
+
+    case FwDlPhase::Preparing: {
+      // loop() already forces scanning/WDGWars off the instant fwDownloading
+      // went true above -- this phase just waits for that to actually take
+      // effect (an async scan already in flight, or deferred lwIP/mbedTLS
+      // cleanup from whatever TLS session ran right before this button
+      // press) before spending the DMA pool on a new TLS handshake. Polls
+      // at most once a second so the modal shows real elapsed time instead
+      // of sitting unchanged on "Starting...".
+      uint32_t elapsed = millis() - fwDl.prepStartMs;
+      if (elapsed == 0 || millis() - fwDl.prepLastLogMs >= 1000) {
+        fwDl.prepLastLogMs = millis();
+        uint32_t dmaLargest = heap_caps_get_largest_free_block(MALLOC_CAP_DMA);
+        fwDownloadStage = "Waiting for memory to free up (" + String(elapsed / 1000) + "s)...";
+        fwLogAppend("Settling -- dmaLargest=%u (%lus elapsed)", (unsigned)dmaLargest, (unsigned long)(elapsed / 1000));
+      }
+
+      bool minElapsed = elapsed >= FW_DL_PREP_MIN_MS;
+      bool timedOut   = elapsed >= FW_DL_PREP_MAX_MS;
+      uint32_t dmaLargestNow = heap_caps_get_largest_free_block(MALLOC_CAP_DMA);
+      bool healthy = dmaLargestNow >= FW_DL_DMA_HEALTHY_THRESHOLD;
+
+      if (minElapsed && (healthy || timedOut)) {
+        if (healthy) {
+          fwLogAppend("Memory looks healthy (dmaLargest=%u) -- connecting", (unsigned)dmaLargestNow);
+        } else {
+          fwLogAppend("Memory still low (dmaLargest=%u) after %lus -- connecting anyway",
+                      (unsigned)dmaLargestNow, (unsigned long)(FW_DL_PREP_MAX_MS / 1000));
+        }
+        fwDl.connectAttempt = 0;
+        fwDownloadStage     = "Connecting...";
+        fwDl.phase          = FwDlPhase::Connecting;
+      }
+      break;
+    }
+
+    case FwDlPhase::Connecting: {
+      fwDl.connectAttempt++;
+      fwLogAppend("Connecting (attempt %d/%d)...", fwDl.connectAttempt, FW_DL_CONNECT_MAX_ATTEMPTS);
+
+      bool   connectFailed = false;
+      bool   dmaFailure    = false;
+      String failReason;
+
+      // Manually handle GitHub's one-hop redirect to
+      // objects.githubusercontent.com instead of HTTPC_FORCE_FOLLOW_REDIRECTS.
+      // That mode closes the first (github.com) TLS session and immediately
+      // opens the second (heavier) one back-to-back with no settle time.
+      // Instrumented testing showed this redirect target can fail to
+      // allocate memory for RSA certificate verification (-17040: RSA
+      // public key operation / BIGNUM allocation failure) even starting
+      // from an otherwise healthy pool -- giving the first connection's
+      // just-freed resources a brief moment to actually return to the
+      // MALLOC_CAP_DMA pool before opening the second TLS session is the
+      // one lever this manual approach can pull that FORCE_FOLLOW_REDIRECTS
+      // cannot.
+      String targetUrl = fwOwnAssetUrl;
+      for (int hop = 0; hop < 2; hop++) {
+        fwDl.client = new WiFiClientSecure();
+        fwDl.client->setInsecure();
+        fwDl.http = new HTTPClient();
+        fwDl.http->setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);  // handled manually here
+        // HTTPClient::GET() below is a blocking call -- loop() (and therefore
+        // server.handleClient(), and the Web UI's progress poll) is frozen
+        // for however long it takes to resolve. A real DMA-alloc failure
+        // surfaces almost instantly, but a genuine network hang would
+        // otherwise freeze the Web UI for the full timeout, twice per
+        // attempt (two hops) -- kept short so a stuck connection doesn't
+        // leave the modal looking dead for too long.
+        fwDl.http->setTimeout(10000);
+
+        if (!fwDl.http->begin(*fwDl.client, targetUrl)) {
+          connectFailed = true;
+          failReason    = "HTTP begin failed";
+          break;
+        }
+
+        int code = fwDl.http->GET();
+        bool isRedirect = (code == HTTP_CODE_MOVED_PERMANENTLY || code == HTTP_CODE_FOUND ||
+                           code == HTTP_CODE_SEE_OTHER || code == HTTP_CODE_TEMPORARY_REDIRECT);
+
+        if (isRedirect && hop == 0) {
+          String location = fwDl.http->getLocation();
+          fwDl.http->end();
+          delete fwDl.http;   fwDl.http   = nullptr;
+          delete fwDl.client; fwDl.client = nullptr;
+          if (location.length() == 0) {
+            connectFailed = true;
+            failReason    = "Redirect with no Location header";
+            break;
+          }
+          targetUrl = location;
+          fwLogAppend("Redirected to CDN -- settling before second connection");
+          yield();
+          delay(400);
+          continue;  // second hop, fresh client/http against the CDN URL
+        }
+
+        if (code != HTTP_CODE_OK) {
+          connectFailed = true;
+          if (code < 0) {
+            char errBuf[100];
+            int sslErr = fwDl.client->lastError(errBuf, sizeof(errBuf));
+            failReason = "HTTP " + String(code) + " (TLS " + String(sslErr) + ": " + errBuf + ")";
+            // DMA-pool pressure against this specific target does NOT
+            // reliably surface as any one consistent mbedTLS error code --
+            // observed in the field as -32512 (MBEDTLS_ERR_SSL_ALLOC_FAILED),
+            // -29312 ("connection indicated an EOF"), -1 ("Generic error",
+            // with an explicit "esp-aes: Failed to allocate memory" driver
+            // log alongside it), and -17040 (RSA public key operation /
+            // BIGNUM allocation failure) across different attempts and
+            // sessions. Rather than guess at which mbedTLS codes mean the
+            // same thing, classify directly from the measured pool size
+            // instead -- see FW_DL_DMA_HEALTHY_THRESHOLD above.
+            dmaFailure = (heap_caps_get_largest_free_block(MALLOC_CAP_DMA) < FW_DL_DMA_HEALTHY_THRESHOLD);
+            fwLogDmaHeap("Download connect fail");
+          } else {
+            failReason = "HTTP " + String(code);
+          }
+          break;
+        }
+
+        break;  // success -- fwDl.client/fwDl.http stay alive for the Downloading phase
+      }
+
+      if (connectFailed) {
+        fwLogAppend("%s -- attempt %d/%d", failReason.c_str(), fwDl.connectAttempt, FW_DL_CONNECT_MAX_ATTEMPTS);
+        fwDownloadCleanup();
+        if (dmaFailure) {
+          fwDownloadFail("Low memory (TLS alloc failed) -- wait a few seconds and try again");
+          return;
+        }
+        if (fwDl.connectAttempt < FW_DL_CONNECT_MAX_ATTEMPTS) {
+          delay(500);
+          return;  // retry next tick, phase stays Connecting
+        }
+        fwDownloadFail(failReason);
+        return;
+      }
+
+      int len = fwDl.http->getSize();
+      if (len <= 0) { fwDownloadFail("Unknown content length"); return; }
+
+      digitalWrite(PINS.tft_cs, HIGH);
+      if (!SD.exists("/Firmware")) SD.mkdir("/Firmware");
+      if (SD.exists(fwDl.destPath)) SD.remove(fwDl.destPath);  // delete before write
+      fwDl.file = SD.open(fwDl.destPath, FILE_WRITE);
+      if (!fwDl.file) { fwDownloadFail("Cannot open destination file"); return; }
+
+      fwDl.total               = len;
+      fwDl.remaining           = len;
+      fwDl.lastLoggedPct       = 0;
+      fwDl.lastDataMs          = millis();
+      fwDownloadTotalBytes     = (uint32_t)len;
+      fwDownloadStage          = "Downloading...";
+      fwLogAppend("Connected -- downloading %d bytes", len);
+      fwDl.phase               = FwDlPhase::Downloading;
+      break;
+    }
+
+    case FwDlPhase::Downloading: {
+      if (!fwDl.http->connected() && fwDl.remaining > 0) {
+        fwDownloadFail("Connection lost");
+        return;
+      }
+      WiFiClient* stream = fwDl.http->getStreamPtr();
+      size_t avail = stream->available();
+      if (avail == 0) {
+        if (millis() - fwDl.lastDataMs > FW_DL_STALL_MS) fwDownloadFail("Download stalled");
+        return;  // nothing ready yet -- try again next tick
+      }
+
+      uint8_t buf[2048];
+      int want = (int)((avail > sizeof(buf)) ? sizeof(buf) : avail);
+      int n = stream->readBytes(buf, want);
+      if (n <= 0) return;
+      digitalWrite(PINS.tft_cs, HIGH);
+      if (fwDl.file.write(buf, n) != (size_t)n) { fwDownloadFail("SD write failed"); return; }
+
+      fwDl.remaining    -= n;
+      fwDownloadedBytes += (uint32_t)n;
+      fwDl.lastDataMs    = millis();
+
+      int pct = (fwDl.total > 0) ? (int)(((uint64_t)fwDownloadedBytes * 100) / fwDl.total) : 0;
+      if (pct >= fwDl.lastLoggedPct + 10) {
+        fwDl.lastLoggedPct = (pct / 10) * 10;
+        fwLogAppend("Downloaded %d%% (%u / %u bytes)", pct, (unsigned)fwDownloadedBytes, (unsigned)fwDl.total);
+      }
+
+      if (fwDl.remaining <= 0) {
+        fwDl.file.close();
+        fwDl.http->end();
+        delete fwDl.http;   fwDl.http   = nullptr;
+        delete fwDl.client; fwDl.client = nullptr;
+        fwDownloading   = false;
+        fwDownloaded    = true;
+        fwDownloadStage = "Downloaded -- ready to install";
+        fwLogAppend("Download complete (%u bytes)", (unsigned)fwDownloadedBytes);
+        fwDl.phase = FwDlPhase::Idle;
+      }
+      break;
+    }
+
+    default:
+      break;
+  }
+}
+
+// Reads the already-downloaded SD file back in and flashes it via Update.h.
+// Purely local (SD -> flash), no network -- a couple of seconds for a
+// ~1.3MB image, so unlike the download step this stays a simple blocking
+// call.
+static bool fwInstallFromSD() {
+  if (fwInstalling) return false;
+  if (!fwDownloaded) {
+    fwInstallError = "No firmware downloaded";
+    return false;
+  }
+  if (!sdOk) {
+    fwInstallError = "SD not available";
+    return false;
+  }
+
+  fwInstalling   = true;
+  fwInstallError = "";
+
+  String path = String("/Firmware/") + FW_OWN_ASSET;
+  digitalWrite(PINS.tft_cs, HIGH);
+  File f = SD.open(path, FILE_READ);
+  if (!f) {
+    fwInstallError = "Cannot open downloaded file";
+    fwLogAppend("ERROR: %s", fwInstallError.c_str());
+    fwInstalling = false;
+    return false;
+  }
+
+  size_t size = f.size();
+  if (size == 0) {
+    f.close();
+    fwInstallError = "Downloaded file is empty";
+    fwLogAppend("ERROR: %s", fwInstallError.c_str());
+    fwInstalling = false;
+    return false;
+  }
+
+  if (!Update.begin(size, U_FLASH)) {
+    fwInstallError = String("Update.begin failed: ") + Update.errorString();
+    fwLogAppend("ERROR: %s", fwInstallError.c_str());
+    f.close();
+    fwInstalling = false;
+    return false;
+  }
+
+  fwLogAppend("Flashing %u bytes...", (unsigned)size);
+  uint8_t buf[1024];
+  size_t  written = 0;
+  bool    writeFailed = false;
+  while (f.available()) {
+    int n = f.read(buf, sizeof(buf));
+    if (n <= 0) break;
+    if (Update.write(buf, n) != (size_t)n) { writeFailed = true; break; }
+    written += (size_t)n;
+    yield();
+  }
+  f.close();
+
+  if (writeFailed || written != size) {
+    fwInstallError = "Flash write failed";
+    fwLogAppend("ERROR: %s", fwInstallError.c_str());
+    Update.abort();
+    fwInstalling = false;
+    return false;
+  }
+  if (!Update.end(true)) {
+    fwInstallError = String("Update.end failed: ") + Update.errorString();
+    fwLogAppend("ERROR: %s", fwInstallError.c_str());
+    fwInstalling = false;
+    return false;
+  }
+
+  // Delete the staged image now that it's been successfully flashed --
+  // otherwise the boot-time staged-install check in setup() (which only
+  // looks at whether this file exists on SD) would find the same file
+  // still present on every subsequent boot and re-flash the identical
+  // image forever instead of booting normally into it.
+  SD.remove(path);
+
+  fwLogAppend("Flash OK -- rebooting");
+  Serial.println("[FWUPD] Flash OK -- restarting");
+  closeLogFile();
+  delay(500);
+  ESP.restart();
+  return true;  // unreached
+}
+
+static bool fwDownloadToSD(const String& url, const String& destPath) {
+  if (url.length() == 0) return false;
+  if (!sdOk) return false;
+
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+  http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
+  http.setTimeout(20000);
+  if (!http.begin(client, url)) return false;
+
+  // Retry transient TLS connect failures -- same esp-aes/DMA-descriptor
+  // allocation pressure the test-key/token functions guard against can hit
+  // here too, especially since this is often one of several back-to-back
+  // HTTPS connections during a single "Install Update" pass. HTTPClient::
+  // connect() re-attempts _client->connect() on every call as long as the
+  // previous attempt left it disconnected (returnError() stops the client
+  // on failure), so simply calling GET() again is sufficient -- no need to
+  // http.end()/begin() between attempts.
+  int code = -1;
+  for (int attempt = 1; attempt <= 3; attempt++) {
+    code = http.GET();
+    if (code == HTTP_CODE_OK) break;
+    if (code < 0) {
+      char errBuf[100];
+      int sslErr = client.lastError(errBuf, sizeof(errBuf));
+      Serial.printf("[FWUPD] Stage download (%s) HTTP %d (TLS %d: %s) -- attempt %d/3\n",
+                    destPath.c_str(), code, sslErr, errBuf, attempt);
+      if (attempt < 3) { delay(500); yield(); }
+    } else {
+      Serial.printf("[FWUPD] Stage download (%s) HTTP %d\n", destPath.c_str(), code);
+      break;  // a real HTTP response was received -- retrying won't change it
+    }
+  }
+  if (code != HTTP_CODE_OK) {
+    http.end();
+    return false;
+  }
+
+  int len = http.getSize();
+  if (len <= 0) { http.end(); return false; }
+
+  digitalWrite(PINS.tft_cs, HIGH);
+  if (!SD.exists("/Firmware")) SD.mkdir("/Firmware");
+  if (SD.exists(destPath)) SD.remove(destPath);  // delete before write
+
+  File f = SD.open(destPath, FILE_WRITE);
+  if (!f) { http.end(); return false; }
+
+  WiFiClient* stream = http.getStreamPtr();
+  uint8_t buf[1024];
+  int remaining = len;
+  bool ok = true;
+  while (http.connected() && remaining > 0) {
+    size_t avail = stream->available();
+    if (avail) {
+      int want = (int)((avail > sizeof(buf)) ? sizeof(buf) : avail);
+      int n = stream->readBytes(buf, want);
+      if (n <= 0) break;
+      if (f.write(buf, n) != (size_t)n) { ok = false; break; }
+      remaining -= n;
+    } else {
+      delay(2);
+    }
+    yield();
+  }
+  f.close();
+  http.end();
+
+  if (!ok || remaining > 0) { SD.remove(destPath); return false; }
+  return true;
+}
+
+static bool fwHasNodeAsset() {
+  return fwOtherAssetUrls[FW_NODE_ASSET_IDX].length() > 0;
+}
+
+// "Store Piglet Node Firmware": stages /Firmware/PigletNode.ota.bin from the
+// latest GitHub release so headless PigletNode nodes can be pushed updates
+// over ESP-NOW, independent of whether this board's own firmware is current.
+static bool fwStageNodeFirmware() {
+  if (fwStagingNode) return false;
+  if (WiFi.status() != WL_CONNECTED) {
+    fwStageNodeError = "STA WiFi not connected";
+    return false;
+  }
+
+  fwStagingNode    = true;
+  fwStageNodeError = "";
+
+  if (!fwHasNodeAsset()) {
+    // Not resolved yet -- e.g. this board is already on the latest release,
+    // so no Web UI "Check for Update" click has happened this session.
+    fwCheckForUpdate();
+  }
+
+  bool ok = false;
+  if (!fwHasNodeAsset()) {
+    fwStageNodeError = "PigletNode asset not found in latest release";
+  } else {
+    String dest = String("/Firmware/") + FW_OTHER_ASSETS[FW_NODE_ASSET_IDX];
+    ok = fwDownloadToSD(fwOtherAssetUrls[FW_NODE_ASSET_IDX], dest);
+    if (!ok) fwStageNodeError = "Download failed";
+  }
+
+  fwStagingNode = false;
+  Serial.printf("[FWUPD] Store Piglet Node Firmware: %s\n", ok ? "OK" : fwStageNodeError.c_str());
+  return ok;
+}
+
+static void handleUpdateStatus() {
+  // fwLog can hold up to FW_LOG_MAX (2048) bytes of text -- size the
+  // document well above that plus the other fields and JSON overhead.
+  JsonDocument doc(psramJsonAllocator());
+  doc["checked"]          = fwUpdateChecked;
+  doc["available"]        = fwUpdateAvailable;
+  doc["currentVersion"]   = FIRMWARE_VERSION;
+  doc["availableVersion"] = fwAvailableVersion;
+  doc["notes"]            = fwReleaseNotes;
+  doc["checkError"]       = fwCheckError;
+
+  doc["downloading"]      = fwDownloading;
+  doc["downloaded"]       = fwDownloaded;
+  doc["downloadStage"]    = fwDownloadStage;
+  doc["downloadedBytes"]  = fwDownloadedBytes;
+  doc["totalBytes"]       = fwDownloadTotalBytes;
+  doc["downloadError"]    = fwDownloadError;
+
+  doc["installing"]       = fwInstalling;
+  doc["installError"]     = fwInstallError;
+
+  doc["log"]              = fwLog;
+
+  doc["nodeAssetKnown"]   = fwHasNodeAsset();
+  doc["stagingNode"]      = fwStagingNode;
+  doc["stageNodeError"]   = fwStageNodeError;
+
+  String out;
+  out.reserve(measureJson(doc) + 1);
+  serializeJson(doc, out);
+  server.send(200, "application/json", out);
+}
+
+static void handleUpdateCheck() {
+  if (WiFi.status() != WL_CONNECTED) {
+    server.send(400, "application/json", "{\"ok\":false,\"message\":\"STA WiFi not connected\"}");
+    return;
+  }
+  fwCheckForUpdate();
+
+  bool ok = (fwCheckError.length() == 0);
+  JsonDocument doc(psramJsonAllocator());
+  doc["ok"]               = ok;
+  doc["message"]          = fwCheckError;
+  doc["available"]        = fwUpdateAvailable;
+  doc["availableVersion"] = fwAvailableVersion;
+
+  String out;
+  out.reserve(measureJson(doc) + 1);
+  serializeJson(doc, out);
+  server.send(ok ? 200 : 502, "application/json", out);
+}
+
+static void handleUpdateDownloadStart() {
+  fwDownloadStart();
+  // fwDownloadStart() is synchronous but non-blocking -- it only validates
+  // preconditions and arms the state machine fwDownloadTick() drives from
+  // loop(). fwDownloading is true here if a transfer is now (still) in
+  // progress; otherwise fwDownloadError holds the rejection reason.
+  bool ok = fwDownloading;
+
+  JsonDocument doc(psramJsonAllocator());
+  doc["ok"]    = ok;
+  doc["error"] = fwDownloadError;
+
+  String out;
+  out.reserve(measureJson(doc) + 1);
+  serializeJson(doc, out);
+  server.send(ok ? 200 : 400, "application/json", out);
+}
+
+static void handleUpdateDownloadCancel() {
+  fwDownloadCancel();
+  server.send(200, "text/plain", "OK");
+}
+
+// Deletes every file currently staged in /Firmware/ (this board's own
+// downloaded-but-not-yet-installed image, plus anything staged for the mesh
+// Core-push engine) -- lets the operator clear a stuck/partial download or
+// just reclaim SD space without pulling the card.
+static void handleUpdateClearFirmware() {
+  bool ok = fwClearFirmwareFolder();
+
+  JsonDocument doc(psramJsonAllocator());
+  doc["ok"] = ok;
+  if (!ok) {
+    doc["error"] = (fwDownloading || fwInstalling)
+      ? "Cannot clear while a download or install is in progress"
+      : "SD not available";
+  }
+
+  String out;
+  out.reserve(measureJson(doc) + 1);
+  serializeJson(doc, out);
+  server.send(ok ? 200 : 400, "application/json", out);
+}
+
+static void handleUpdateInstallFromSD() {
+  // Blocking, but purely local (SD -> flash, no network) so it's quick. On
+  // success this calls ESP.restart() internally and never returns -- a
+  // response is only sent here if it failed before flashing began.
+  bool ok = fwInstallFromSD();
+
+  JsonDocument doc(psramJsonAllocator());
+  doc["ok"]    = ok;
+  doc["error"] = fwInstallError;
+
+  String out;
+  out.reserve(measureJson(doc) + 1);
+  serializeJson(doc, out);
+  server.send(ok ? 200 : 500, "application/json", out);
+}
+
+static void handleUpdateStageNode() {
+  if (WiFi.status() != WL_CONNECTED) { server.send(400, "text/plain", "STA WiFi not connected"); return; }
+
+  bool ok = fwStageNodeFirmware();
+  if (ok) coreOtaPreload();  // reload PSRAM images so the new file is usable without a reboot
+
+  JsonDocument doc(psramJsonAllocator());
+  doc["ok"]    = ok;
+  doc["error"] = fwStageNodeError;
+
+  String out;
+  out.reserve(measureJson(doc) + 1);
+  serializeJson(doc, out);
+  server.send(ok ? 200 : 500, "application/json", out);
+}
+
+// ---- Manual per-node channel-range overrides (Web UI) ----
+static bool webMacParse(const String& s, uint8_t* macOut) {
+  unsigned int v[6];
+  if (sscanf(s.c_str(), "%x:%x:%x:%x:%x:%x", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]) != 6) return false;
+  for (int i = 0; i < 6; i++) macOut[i] = (uint8_t)v[i];
+  return true;
+}
+
+static void handleMeshChannelOverridesGet() {
+  JsonDocument doc(psramJsonAllocator());
+  JsonArray arr = doc.createNestedArray("overrides");
+  uint8_t count = meshChOverrideGetCount();
+  for (uint8_t i = 0; i < count; i++) {
+    uint8_t mac[6]; uint16_t chStart, chEnd;
+    if (!meshChOverrideGetAt(i, mac, chStart, chEnd)) continue;
+    JsonObject o = arr.createNestedObject();
+    char macStr[18];
+    snprintf(macStr, sizeof(macStr), "%02X:%02X:%02X:%02X:%02X:%02X",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    o["mac"]     = macStr;
+    o["chStart"] = chStart;
+    o["chEnd"]   = chEnd;
+  }
+
+  String out;
+  out.reserve(measureJson(doc) + 1);
+  serializeJson(doc, out);
+  server.send(200, "application/json", out);
+}
+
+static void handleMeshChannelOverridesSet() {
+  if (!server.hasArg("mac") || !server.hasArg("chStart") || !server.hasArg("chEnd")) {
+    server.send(400, "application/json", "{\"ok\":false,\"error\":\"Missing mac/chStart/chEnd\"}");
+    return;
+  }
+  uint8_t mac[6];
+  if (!webMacParse(server.arg("mac"), mac)) {
+    server.send(400, "application/json", "{\"ok\":false,\"error\":\"Bad MAC format\"}");
+    return;
+  }
+  int chStart = server.arg("chStart").toInt();
+  int chEnd   = server.arg("chEnd").toInt();
+  bool ok = meshChOverrideSet(mac, chStart, chEnd);
+
+  JsonDocument doc(psramJsonAllocator());
+  doc["ok"] = ok;
+  if (!ok) doc["error"] = "Invalid channel -- must match a supported 2.4/5GHz channel number";
+  String out;
+  out.reserve(measureJson(doc) + 1);
+  serializeJson(doc, out);
+  server.send(ok ? 200 : 400, "application/json", out);
+}
+
+static void handleMeshChannelOverridesClear() {
+  if (!server.hasArg("mac")) { server.send(400, "text/plain", "Missing mac"); return; }
+  uint8_t mac[6];
+  if (!webMacParse(server.arg("mac"), mac)) { server.send(400, "text/plain", "Bad MAC format"); return; }
+  bool ok = meshChOverrideClear(mac);
+  server.send(ok ? 200 : 404, "text/plain", ok ? "OK" : "Not found");
+}
+
+// Fire-and-forget sink for Web UI button-press logging (see logBtn() in
+// INDEX_HTML) -- makes field debugging able to see exactly which control
+// was pressed and when, directly in the serial console.
+static void handleUiLog() {
+  String msg = server.hasArg("msg") ? server.arg("msg") : "(unknown)";
+  Serial.printf("[UI] %s\n", msg.c_str());
+  server.send(200, "text/plain", "OK");
+}
+
 static void startWebServer() {
   server.on("/", handleRoot);
   server.on("/status.json", handleStatus);
@@ -4347,9 +8139,25 @@ static void startWebServer() {
   server.on("/wigle/upload",    HTTP_POST, handleWigleUploadOne);
   server.on("/wdgwars/test",    HTTP_POST, handleWdgwarsTest);
   server.on("/wdgwars/uploadAll",HTTP_POST, handleWdgwarsUploadAll);
+  server.on("/wardrift/test",      HTTP_POST, handleWardriftTest);
+  server.on("/wardrift/uploadAll", HTTP_POST, handleWardriftUploadAll);
   server.on("/reboot",          HTTP_POST, handleReboot);
+  server.on("/uiLog",           HTTP_POST, handleUiLog);
   server.on("/cleanup",         HTTP_POST, handleCleanup);
   server.on("/deleteAll",       HTTP_POST, handleDeleteAll);
+  server.on("/mesh/nodes.json", handleMeshNodes);
+  server.on("/mesh/ota/start",  HTTP_POST, handleMeshOtaStart);
+  server.on("/mesh/ota/cancel", HTTP_POST, handleMeshOtaCancel);
+  server.on("/update/status",         handleUpdateStatus);
+  server.on("/update/check",          HTTP_POST, handleUpdateCheck);
+  server.on("/update/downloadStart",  HTTP_POST, handleUpdateDownloadStart);
+  server.on("/update/downloadCancel", HTTP_POST, handleUpdateDownloadCancel);
+  server.on("/update/clearFirmware",  HTTP_POST, handleUpdateClearFirmware);
+  server.on("/update/installFromSD",  HTTP_POST, handleUpdateInstallFromSD);
+  server.on("/update/stageNode",      HTTP_POST, handleUpdateStageNode);
+  server.on("/mesh/channelOverrides",       HTTP_GET,  handleMeshChannelOverridesGet);
+  server.on("/mesh/channelOverrides",       HTTP_POST, handleMeshChannelOverridesSet);
+  server.on("/mesh/channelOverrides/clear", HTTP_POST, handleMeshChannelOverridesClear);
   server.begin();
   Serial.println("[WEB] Server started");
 }
@@ -4440,7 +8248,10 @@ static void stopAPIfAllowed() {
     forceStatusFullRedraw();
     apExtended = false; apForceClose = false;
     WiFi.setAutoReconnect(false); WiFi.persistent(false);
-    WiFi.disconnect(true, true); delay(50);
+    // wifioff=false -- see the matching comment in handleStaTransitions()
+    // below for why tearing down the STA netif here can crash the
+    // still-running WebServer.
+    WiFi.disconnect(false, true); delay(50);
     if (WiFi.status() != WL_CONNECTED) WiFi.mode(WIFI_STA);
     if (!(userScanOverride && !scanningEnabled)) scanningEnabled = true;
   }
@@ -4455,7 +8266,14 @@ static void handleStaTransitions() {
     // and cause it to return 0 results even while the scan indicator shows active.
     WiFi.setAutoReconnect(false);
     WiFi.persistent(false);
-    WiFi.disconnect(true, false);  // stop reconnect; eraseap=false keeps NVS credentials
+    // wifioff MUST be false here: true calls STA.end(), which tears down
+    // the STA network interface while the WebServer (server.handleClient()
+    // runs every loop() iteration and never stops) may still have a client
+    // connected through it. That previously crashed with a Guru Meditation
+    // Instruction access fault (MEPC=0) inside esp_pbuf_free() ->
+    // esp_netif_free_rx_buffer() -- lwIP freeing a receive buffer that
+    // referenced the just-destroyed interface.
+    WiFi.disconnect(false, false);  // stop reconnect; eraseap=false keeps NVS credentials
     delay(50);
     WiFi.mode(WIFI_STA);  // clean idle STA state ready for scanning
     if (!(userScanOverride && !scanningEnabled)) scanningEnabled = true;
@@ -4504,7 +8322,10 @@ static void checkHomeNetworkReturn() {
     Serial.println("[WIFI] Home network connect failed -- resuming wardriving");
     WiFi.setAutoReconnect(false);
     WiFi.persistent(false);
-    WiFi.disconnect(true, false);  // eraseap=false keeps NVS credentials
+    // wifioff=false -- see the matching comment in handleStaTransitions()
+    // for why tearing down the STA netif here can crash the still-running
+    // WebServer.
+    WiFi.disconnect(false, false);  // eraseap=false keeps NVS credentials
     delay(50);
     WiFi.mode(WIFI_STA);           // idle STA ready for scanning
     return;
@@ -4521,7 +8342,7 @@ static void checkHomeNetworkReturn() {
     if (hasWdg)   Serial.print("WDGoWars ");
     if (hasWigle) Serial.print("WiGLE ");
     Serial.println();
-    uploadAllCsvsToWigle(cfg.maxBootUploads);
+    uploadAllPending(cfg.maxBootUploads);
   } else {
     Serial.println("[UPLOAD] Skipped (SD not ready, no tokens set, or maxBootUploads=0)");
   }
@@ -4534,8 +8355,10 @@ static void processScanResults(int n) {
   String firstSeen = iso8601NowUTC();
   GpsFix g = captureGpsFix();
   double lat = g.lat, lon = g.lon, altM = g.altM, accM = g.accM;
+  bool   havePosition = gpsCoordIsValid(lat, lon);
 
   uint32_t wrote = 0;
+  uint32_t skipped = 0;
   for (int i = 0; i < n; i++) {
     // Periodic cooperative yield so a large batch (dense-area scan) doesn't
     // monopolize the CPU between appendWigleRow()'s own flush-triggered yields.
@@ -4563,6 +8386,12 @@ static void processScanResults(int n) {
     if (is2g) networksFound2G++;
     else      networksFound5G++;
 
+    // Never fabricate a position (0,0 or otherwise) -- if there's no
+    // trustworthy fix or cached last-known-good location yet, skip logging
+    // this network entirely rather than writing "Null Island". It'll be
+    // logged on a later scan cycle once a real position is available.
+    if (!havePosition) { skipped++; continue; }
+
     if (appendWigleRow(mac, ssid, authStr, firstSeen, ch, rssi, lat, lon, altM, accM)) wrote++;
   }
 
@@ -4576,6 +8405,9 @@ static void processScanResults(int n) {
   }
 
   if (wrote > 0) ledPulseGreen();
+  if (skipped > 0) {
+    Serial.printf("[SCAN] %u network(s) not logged -- no valid GPS position yet (never writes 0,0)\n", (unsigned)skipped);
+  }
   Serial.printf("[SCAN] Wrote %lu rows\n", (unsigned long)wrote);
 }
 
@@ -4655,16 +8487,33 @@ static void advancePage() {
   Serial.printf("[PAGE] -> %d\n", next);
 }
 
+// On XIAO ESP32-C5 (the T-Dongle's chip), GPIO0 is the BOOT/flash-mode
+// strapping pin. Although the T-Dongle's button is wired to GPIO28 (not
+// GPIO0), this guard is kept for defense-in-depth consistency with the
+// main Piglet firmware in case of future pin-map changes; set once near
+// the end of setup().
+static const uint32_t BTN_BOOT_SETTLE_MS = 1500;
+static uint32_t btnBootSettleUntilMs = 0;
+
 // Button: triple-tap on pig page (3) = twerk; single press = advance page;
-//         2 s hold on mesh page (4) = toggle Core / Node.
+//         2 s hold on mesh page (4) = toggle Core / Node; double press on
+//         mesh page (4) = toggle the Wardrive Go BLE bridge.
 static void pollButton() {
   static uint32_t pressStartMs  = 0;
   static bool     pressing      = false;
   static bool     longTriggered = false;
-  // Multi-click detection
+  // Multi-click detection -- sliding window: each new click only needs to
+  // land within MULTI_MS of the PREVIOUS click, not of the very first one.
+  // Anchoring the window to the first click made a 3-tap trigger (e.g. the
+  // pig page's sasquatch easter egg) much harder to land than a 2-tap one,
+  // since all 3 taps had to fit inside one fixed window measured from tap 1
+  // -- a sliding window gives the same per-tap timing tolerance no matter
+  // how many taps are in the sequence.
   static uint8_t  clickCount    = 0;
-  static uint32_t firstClickMs  = 0;
+  static uint32_t lastClickMs   = 0;
   static const uint32_t MULTI_MS = 400;  // max gap between taps
+
+  if (millis() < btnBootSettleUntilMs) return;
 
   bool low = (digitalRead(PINS.btn) == LOW);
 
@@ -4685,18 +8534,63 @@ static void pollButton() {
 
   if (!low && pressing) {
     if (!longTriggered) {
+      uint32_t now = millis();
+      if (clickCount > 0 && (now - lastClickMs) > MULTI_MS) {
+        clickCount = 0;  // previous sequence timed out -- start a fresh one
+      }
       clickCount++;
-      if (clickCount == 1) firstClickMs = millis();
+      lastClickMs = now;
     }
     pressing = false;
   }
 
-  // Evaluate click count after multi-tap window expires
-  if (clickCount > 0 && (millis() - firstClickMs) > MULTI_MS) {
+  // Evaluate once the window has elapsed since the most recent click
+  if (clickCount > 0 && (millis() - lastClickMs) > MULTI_MS) {
     if (clickCount >= 3 && currentPage == 3) {
       sasquatchStartTFT();
     } else if (clickCount == 2 && currentPage == 3) {
       pigTwerkStartTFT();
+    } else if (clickCount >= 2 && currentPage == 4) {
+      // Double press on Mesh Node/Core page -> toggle the Wardrive Go BLE
+      // bridge immediately (mesh mode is already active on this page) and
+      // persist the setting, so it also auto-starts on this page after a
+      // reboot -- same effect as flipping the Web UI toggle and saving.
+      cfg.wardriveGoBridge = !cfg.wardriveGoBridge;
+      saveConfigToSD();
+      if (cfg.wardriveGoBridge) wardriveGoBleBegin(meshCoreActive);
+      else                      wardriveGoBleSuspend();
+      Serial.print("[BTN] Double press -> Wardrive Go bridge ");
+      Serial.println(cfg.wardriveGoBridge ? "ENABLED" : "DISABLED");
+    } else if (currentPage == 4 && meshCoreActive && coreUpdatePromptStatus().promptActive) {
+      // "Update Nodes through Core?" prompt showing -- a press here confirms
+      // it instead of advancing to the next page, since the prompt itself is
+      // using this page's normal single-press action.
+      coreUpdatePromptConfirm();
+      Serial.println("[BTN] Press -> mesh update prompt confirmed");
+    } else if (currentPage == 0 && fwDownloaded && !fwDownloading && !fwInstalling) {
+      // Download finished, status page is showing "Restart to install" --
+      // a single press restarts now. The actual install runs automatically
+      // at next boot (see setup()), not here, so it never competes with
+      // anything else for memory.
+      Serial.println("[BTN] Press -> restarting to install firmware update");
+      ESP.restart();
+    } else if (currentPage == 0 && fwUpdateAvailable && !fwDownloading && !fwDownloaded && !fwInstalling) {
+      // Status page is showing the "Firmware update available" banner.
+      // Rather than download in-session, save the already-resolved asset
+      // URL and reboot into a dedicated download-only boot mode (see
+      // runFirmwareUpdateBootMode()) -- fwCheckForUpdate() already spent
+      // this boot's pristine DMA-capable heap pool on the version check, so
+      // any in-session download would inherit that already-degraded pool
+      // no matter how long after boot it ran. A fresh boot gives the
+      // download its own untouched pool instead.
+      Serial.println("[BTN] Press -> saving pending update and rebooting into download mode");
+      fwSavePendingDownload();
+      tft.fillScreen(BLACK);
+      tft.setTextColor(WHITE, BLACK);
+      tftDrawCentered(30, "Rebooting to", 1);
+      tftDrawCentered(45, "download update...", 1);
+      delay(500);
+      ESP.restart();
     } else {
       // Single (or unrecognised multi) press -> advance page
       advancePage();
@@ -4706,6 +8600,235 @@ static void pollButton() {
   }
 }
 
+
+// ================================================================
+//  Dedicated download-only boot mode
+//  Entered instead of the normal rest of setup()/loop() when a pending-
+//  download marker is found on the SD card (saved by the status page's
+//  button press -- see pollButton()). Skips fwCheckForUpdate(), GPS, the
+//  normal boot-upload flow, mesh preload, and the normal Web UI entirely,
+//  so the download's TLS session is the very first (and only) TLS
+//  operation this boot performs, giving it the healthiest possible
+//  MALLOC_CAP_DMA heap pool instead of inheriting whatever a Check-for-
+//  Update call already left behind. Never returns: every path ends in
+//  ESP.restart(), either into the newly installed firmware on success, or
+//  back to a normal boot on failure/giving up.
+// ================================================================
+static void runFirmwareUpdateBootMode() {
+  Serial.println("[BOOT] Pending download found -- entering dedicated download-only boot mode");
+
+  // Each line gets its own fixed Y position with generous spacing and is
+  // truncated to what actually fits in this 80px-wide portrait panel at
+  // text size 1 (13 chars) -- fwDownloadStage in particular can run well
+  // past that (e.g. "Waiting for memory to free up (29s)..."), and letting
+  // it wrap (tftDrawCentered() now disables wrap too, as a second layer of
+  // protection) used to run straight into the line below.
+  auto showMsg = [&](const String& l1, const String& l2 = "", const String& l3 = "") {
+    auto trunc = [](String s) -> String {
+      if (s.length() > 13) s = s.substring(0, 13);
+      return s;
+    };
+    tft.fillScreen(BLACK);
+    tft.setTextColor(WHITE, BLACK);
+    tftDrawCentered(20, trunc(l1).c_str(), 1);
+    tftDrawCentered(40, trunc(l2).c_str(), 1);
+    tftDrawCentered(60, trunc(l3).c_str(), 1);
+  };
+
+  showMsg("Connecting to WiFi", "for firmware update...");
+
+  WiFi.mode(WIFI_STA);
+  bool staOk = connectSTA(15000);
+  if (!staOk) {
+    Serial.println("[BOOT] Download mode: STA connect failed -- returning to normal boot");
+    showMsg("WiFi connect failed.", "Returning to normal", "boot...");
+    fwClearPendingDownload();
+    delay(2000);
+    ESP.restart();
+  }
+
+  if (!fwResumePendingDownload()) {
+    Serial.println("[BOOT] Download mode: could not resume pending download -- returning to normal boot");
+    fwClearPendingDownload();
+    delay(1000);
+    ESP.restart();
+  }
+
+  uint32_t lastDisp = 0;
+  while (true) {
+    fwDownloadTick();
+
+    if (millis() - lastDisp > 300) {
+      lastDisp = millis();
+      String pct = "";
+      if (fwDownloadTotalBytes > 0) {
+        int p = (int)(((uint64_t)fwDownloadedBytes * 100) / fwDownloadTotalBytes);
+        pct = String(p) + "%";  // screen is too narrow for the byte counts too -- see Serial for those
+      }
+      showMsg("Updating...", fwDownloadStage, pct);
+    }
+
+    if (fwDownloaded) {
+      Serial.println("[BOOT] Download mode: download complete -- installing");
+      showMsg("Download complete.", "Installing...", "Do not power off.");
+      // Clear the pending-download marker before attempting the install --
+      // if the install itself fails or is interrupted, the normal boot's
+      // own staged-install check (which deletes a bad file on failure)
+      // takes over from here instead of this mode re-downloading from
+      // scratch.
+      fwClearPendingDownload();
+      fwInstallFromSD();  // restarts on success; only returns on failure
+      Serial.printf("[BOOT] Download mode: install failed: %s -- returning to normal boot\n", fwInstallError.c_str());
+      showMsg("Install failed.", "Returning to normal", "boot...");
+      delay(2000);
+      ESP.restart();
+    }
+
+    if (!fwDownloading && fwDownloadError.length() > 0) {
+      Serial.printf("[BOOT] Download mode: gave up -- %s -- returning to normal boot\n", fwDownloadError.c_str());
+      showMsg("Update failed:", fwDownloadError, "Returning to normal boot");
+      fwClearPendingDownload();
+      delay(3000);
+      ESP.restart();
+    }
+
+    delay(10);
+  }
+}
+
+// ================================================================
+//  Boot-time "update available" prompt
+//  Shown immediately when fwCheckForUpdate() finds a newer release --
+//  pauses the rest of the boot sequence (GPS init, boot uploads, scanning)
+//  for a short window so someone standing at the device can press the
+//  button right away to start the download, instead of having to first
+//  find the status page once normal operation begins. A press here does
+//  the same thing as the status page's single-press action for this
+//  banner (see pollButton()): save the pending-download marker and
+//  reboot into runFirmwareUpdateBootMode(). If the window elapses with
+//  no press, the prompt is dismissed and the boot sequence continues
+//  untouched -- fwUpdateAvailable stays true, so the status page keeps
+//  showing the same banner for the rest of this session (see
+//  updateTFT()).
+// ================================================================
+static const uint32_t FW_BOOT_PROMPT_MS = 10000;
+
+static void waitForUpdatePromptOrTimeout() {
+  if (PINS.btn < 0) return;  // no button on this board -- nothing to wait on
+
+  Serial.println("[BOOT] Firmware update available -- pausing boot for button press...");
+
+  uint32_t start        = millis();
+  int      lastRaw      = digitalRead(PINS.btn);
+  uint32_t lastChangeMs = start;
+  uint32_t lastDrawnSec = 0xFFFFFFFF;  // force an immediate first draw
+
+  while (millis() - start < FW_BOOT_PROMPT_MS) {
+    uint32_t elapsed  = millis() - start;
+    uint32_t secsLeft = (FW_BOOT_PROMPT_MS - elapsed + 999) / 1000;
+
+    if (secsLeft != lastDrawnSec) {
+      lastDrawnSec = secsLeft;
+      tft.fillScreen(BLACK);
+      tft.setTextColor(WHITE, BLACK);
+      tftDrawCentered(10, "Update!", 2);
+      int y = 40;
+      tftDrawCentered(y, fwAvailableVersion.c_str(), 1); y += 16;
+      tftDrawCentered(y, "Press button to", 1); y += 12;
+      tftDrawCentered(y, "download", 1); y += 16;
+      char buf[16];
+      snprintf(buf, sizeof(buf), "(%lus)", (unsigned long)secsLeft);
+      tftDrawCentered(y, buf, 1);
+    }
+
+    int raw = digitalRead(PINS.btn);
+    if (raw != lastRaw) {
+      lastRaw      = raw;
+      lastChangeMs = millis();
+    } else if (raw == LOW && (millis() - lastChangeMs) > 40) {
+      // Debounced press -- same action as the status page's single-press
+      // handler for this banner (see pollButton()).
+      Serial.println("[BOOT] Button pressed during update prompt -- saving pending download and rebooting");
+      fwSavePendingDownload();
+      tft.fillScreen(BLACK);
+      tft.setTextColor(WHITE, BLACK);
+      tftDrawCentered(30, "Rebooting to", 1);
+      tftDrawCentered(45, "download update...", 1);
+      delay(500);
+      ESP.restart();
+    }
+
+    delay(10);
+  }
+
+  Serial.println("[BOOT] Update prompt timed out -- continuing normal boot");
+  uiFirstDraw = true;  // force a clean full redraw once loop() resumes drawing
+}
+
+// ================================================================
+//  Core-boot "entering Core mode" window
+//  Shown only when meshModeOnBoot=Core AND the boot-time STA connection to
+//  the home network succeeded. A Core-only board is about to go fully
+//  headless into ESP-Now (STA torn down, Web UI unreachable) right after
+//  this -- this window gives an operator a chance to reach the Web UI
+//  (already running at this point, over the home network) before that
+//  happens. Counts down CORE_BOOT_CONNECT_MS; the instant handleRoot()
+//  serves a request (see webUiClientSeen), the countdown is abandoned and
+//  this returns false -- Core auto-start is skipped for the rest of this
+//  boot, and normal operation continues instead, so an operator can use
+//  the Web UI's existing Mesh-Mode-on-Boot dropdown or Delete All button
+//  without anything new having to be built for that.
+//  Returns true if the window elapsed with no request observed, meaning
+//  the caller should proceed into Core mode exactly as before.
+// ================================================================
+static const uint32_t CORE_BOOT_CONNECT_MS = 20000;
+
+static bool waitForCoreBootWindowOrTimeout() {
+  Serial.println("[BOOT] Core mode: 20s window to reach Web UI before going headless...");
+  webUiClientSeen = false;
+
+  uint32_t start        = millis();
+  uint32_t lastDrawnSec = 0xFFFFFFFF;  // force an immediate first draw
+
+  while (millis() - start < CORE_BOOT_CONNECT_MS) {
+    server.handleClient();  // Web UI is already running -- actually serve requests here
+
+    if (webUiClientSeen) {
+      Serial.println("[BOOT] Web UI accessed during Core connect window -- cancelling Core auto-start");
+      tft.fillScreen(BLACK);
+      tft.setTextColor(WHITE, BLACK);
+      tftDrawCentered(10, "Core Mode", 2);
+      int y = 36;
+      tftDrawCentered(y, "Web UI active --", 1); y += 12;
+      tftDrawCentered(y, "Core on hold.", 1); y += 16;
+      tftDrawCentered(y, "Change Mesh Mode or", 1); y += 12;
+      tftDrawCentered(y, "Delete All in Web UI,", 1); y += 12;
+      tftDrawCentered(y, "or reboot to retry.", 1);
+      return false;
+    }
+
+    uint32_t elapsed  = millis() - start;
+    uint32_t secsLeft = (CORE_BOOT_CONNECT_MS - elapsed + 999) / 1000;
+
+    if (secsLeft != lastDrawnSec) {
+      lastDrawnSec = secsLeft;
+      tft.fillScreen(BLACK);
+      tft.setTextColor(WHITE, BLACK);
+      tftDrawCentered(10, "Core Mode", 2);
+      int y = 40;
+      char buf[20];
+      snprintf(buf, sizeof(buf), "Entering in %lus", (unsigned long)secsLeft);
+      tftDrawCentered(y, buf, 1); y += 16;
+      tftDrawCentered(y, "Web UI at:", 1); y += 12;
+      tftDrawCentered(y, WiFi.localIP().toString().c_str(), 1);
+    }
+
+    delay(10);
+  }
+
+  Serial.println("[BOOT] Core connect window elapsed -- proceeding to Core mode");
+  return true;
+}
 
 // ================================================================
 //  setup()
@@ -4732,6 +8855,14 @@ void setup() {
 
   Serial.println();
   Serial.printf("[BOOT] Reset reason: %d\n", (int)esp_reset_reason());
+
+  // Must happen before anything touches TLS (fwCheckForUpdate(), any
+  // upload/test-key call, etc.) and must only ever be set once per boot.
+  if (psramFound()) {
+    mbedtls_platform_set_calloc_free(tlsCallocPsram, tlsFreeAny);
+    Serial.println("[BOOT] mbedTLS allocations -> PSRAM");
+  }
+
   networksFound2G = 0;
   networksFound5G = 0;
   bleFound        = 0;
@@ -4787,6 +8918,47 @@ void setup() {
     if (test) test.close();
     else { sdOk = false; ledRed(); }
   }
+
+  // Dedicated download-only boot mode: the status page's button press now
+  // saves the resolved asset URL and reboots instead of downloading
+  // in-session (see pollButton()), so this check must run before anything
+  // else gets a chance to use TLS (including the normal fwCheckForUpdate()
+  // call further down). Never returns if taken.
+  if (fwHasPendingDownload()) {
+    runFirmwareUpdateBootMode();
+  }
+
+  // Resume an on-device firmware update staged by a previous session: the
+  // "Download & Install" on-device flow (status page button press) writes
+  // this board's own release asset to /Firmware/ and asks the user to
+  // restart rather than installing immediately, so the install itself never
+  // competes with anything else for memory -- see updateTFT()/pollButton()
+  // for the download/restart side of this flow. fwInstallFromSD() normally
+  // requires fwDownloaded to already be true (set by this session's own
+  // download); after a fresh boot that in-RAM flag is gone, so set it here
+  // once the file's presence on SD is confirmed. A failed install
+  // (corrupt/partial file) deletes it so a bad image can't block every boot.
+  if (sdOk && SD.exists(String("/Firmware/") + FW_OWN_ASSET)) {
+    Serial.println("[BOOT] Staged firmware update found -- installing...");
+    tft.fillScreen(BLACK);
+    tft.setTextColor(WHITE, BLACK);
+    tftDrawCentered(20, "Installing", 2);
+    tftDrawCentered(50, "firmware update...", 1);
+    tftDrawCentered(85, "Do not power off", 1);
+    fwDownloaded = true;
+    if (!fwInstallFromSD()) {
+      // fwInstallFromSD() only returns on failure -- success calls
+      // ESP.restart() internally and never comes back here.
+      Serial.printf("[BOOT] Staged firmware install failed: %s -- removing file\n", fwInstallError.c_str());
+      SD.remove(String("/Firmware/") + FW_OWN_ASSET);
+      fwDownloaded = false;
+    }
+  }
+
+  // Mesh Core OTA images: load once now (PSRAM-resident) so that entering
+  // Core mode later via long-press -- with no reboot in between -- already
+  // has whatever /Firmware/*.ota.bin images are on the card ready to push.
+  coreOtaPreload();
 
   // GPS (UART via Qwiic connector)
   // QWIIC pinout: RX = GPIO12 (from GPS TX), TX = GPIO11 (to GPS RX).
@@ -4861,6 +9033,15 @@ void setup() {
   startWebServer();
   lastStaStatus = WiFi.status();
 
+  // Self-update check: boot-only, separate from the mid-drive "home network
+  // seen" auto-upload path. Silent/non-fatal if offline.
+  if (staOk) {
+    fwCheckForUpdate();
+    if (fwUpdateAvailable) {
+      waitForUpdatePromptOrTimeout();
+    }
+  }
+
   if (staOk) {
     Serial.print("[WEB] STA IP: "); Serial.println(WiFi.localIP());
   } else {
@@ -4877,6 +9058,7 @@ void setup() {
       if (root) {
         File f = root.openNextFile();
         while (f) {
+          f.setBufferSize(64);  // avoid the 4KB default stdio buffer -- see addDirFiles()
           String path = normalizeSdPath("/logs", f.name());
           if (path.endsWith(".csv")) toDelete.push_back(path);
           f.close(); f = root.openNextFile();
@@ -4888,9 +9070,11 @@ void setup() {
         if (!csvHasDataRows(path, &sz)) {
           Serial.printf("[CLEANUP] Empty CSV (%u bytes), deleting: %s\n", (unsigned)sz, pathBasename(path).c_str());
           if (!SD.remove(path)) Serial.printf("[CLEANUP] WARNING: SD.remove failed for %s -- file left in place\n", pathBasename(path).c_str());
+          clearUploadState(pathBasename(path));
         }
       }
     }
+    pruneUploadState();  // drop ledger entries for files no longer in /logs
   }
 
   // Boot upload: WDGoWars first (if key set), then WiGLE (if token set).
@@ -4903,7 +9087,7 @@ void setup() {
       if (hasWdg)   Serial.print("WDGoWars ");
       if (hasWigle) Serial.print("WiGLE");
       Serial.println();
-      uploadAllCsvsToWigle(cfg.maxBootUploads);
+      uploadAllPending(cfg.maxBootUploads);
     } else if (!staOk || !sdOk) {
       Serial.println("[UPLOAD] Skipped (STA/SD not ready).");
     } else if (cfg.maxBootUploads == 0) {
@@ -4961,29 +9145,44 @@ void setup() {
       pageNeedsInit[4] = true;
       enterNodeMode();
     } else if (mm == "core") {
-      // Tear down STA cleanly before entering Core — the STA connection
-      // (if any) was only needed for auto-upload and must not remain active
-      // or ESP-Now channel control will conflict with the STA home channel.
-      if (WiFi.status() == WL_CONNECTED || WiFi.getMode() != WIFI_OFF) {
-        // Give any WDGoWars jobs queued during boot upload a brief chance to
-        // resolve before we drop the STA connection they'd need to check on.
-        wdgwarsDrainPendingJobs(5000);
+      // Give an operator a reachable window before this board goes fully
+      // headless into ESP-Now Core mode (STA torn down below, Web UI no
+      // longer reachable) -- only possible if STA actually connected to the
+      // home network above. If the Web UI is accessed during that window,
+      // Core auto-start is skipped entirely for this boot; the existing Web
+      // UI already has what's needed from there (Mesh Mode on Boot dropdown
+      // + Save & Reboot, Delete All), so nothing new is built for that.
+      bool proceedToCore = !staOk || waitForCoreBootWindowOrTimeout();
 
-        Serial.println("[BOOT] Tearing down STA before Core mode");
-        WiFi.disconnect(true, true);
-        WiFi.mode(WIFI_OFF);
-        delay(150);
+      if (proceedToCore) {
+        // Tear down STA cleanly before entering Core — the STA connection
+        // (if any) was only needed for auto-upload and must not remain active
+        // or ESP-Now channel control will conflict with the STA home channel.
+        if (WiFi.status() == WL_CONNECTED || WiFi.getMode() != WIFI_OFF) {
+          Serial.println("[BOOT] Tearing down STA before Core mode");
+          WiFi.disconnect(true, true);
+          WiFi.mode(WIFI_OFF);
+          delay(150);
+        }
+        Serial.println("[BOOT] meshModeOnBoot=Core — entering Mesh Core mode");
+        currentPage = 4;
+        enterCoreMode();
+        pageNeedsInit[4] = true;
+      } else {
+        Serial.println("[BOOT] Core auto-start cancelled -- Web UI was accessed during the connect window");
+        pageNeedsInit[currentPage] = true;
       }
-      Serial.println("[BOOT] meshModeOnBoot=Core — entering Mesh Core mode");
-      currentPage = 4;
-      enterCoreMode();
-      pageNeedsInit[4] = true;
     }
   }
 
   updateTFT(0);
   ledOff();
   enableModemSleep();
+
+  // Arm the button boot-settle guard now, right as loop() is about to start —
+  // see pollButton() for the rationale.
+  btnBootSettleUntilMs = millis() + BTN_BOOT_SETTLE_MS;
+
   Serial.printf("[BOOT] CPU: %lu MHz\n", (unsigned long)getCpuFrequencyMhz());
   Serial.println("=== Boot complete ===");
 }
@@ -5019,7 +9218,7 @@ void loop() {
   if (gpsHasFix) {
     float hdop = gps.hdop.isValid()       ? gps.hdop.hdop()           : 99.0f;
     int   sats = gps.satellites.isValid() ? (int)gps.satellites.value() : 0;
-    if (hdop <= 10.0f && sats >= 3) {
+    if (hdop <= 10.0f && sats >= 3 && gpsCoordIsValid(gps.location.lat(), gps.location.lng())) {
       lastLat        = gps.location.lat();
       lastLon        = gps.location.lng();
       lastAlt        = gps.altitude.isValid() ? gps.altitude.meters() : 0.0;
@@ -5029,8 +9228,13 @@ void loop() {
     }
   }
 
-  // GPS health log every 10 s until fix acquired
-  if (!gpsHasFix) {
+  // GPS health log every 10 s until fix acquired. Skipped during a firmware
+  // download: each burst of Serial.printf() over the native USB-Serial/JTAG
+  // CDC interface measurably dipped MALLOC_CAP_DMA largest-free-block in
+  // field testing (the USB peripheral's own internal buffers compete for
+  // the same DMA-capable heap pool TLS needs), right when that pool is
+  // already under the most pressure.
+  if (!gpsHasFix && !fwDownloading) {
     static uint32_t lastGpsDiagMs = 0;
     if (millis() - lastGpsDiagMs >= 10000) {
       lastGpsDiagMs = millis();
@@ -5108,10 +9312,10 @@ void loop() {
     checkHomeNetworkReturn();
   }
 
-  // Check on any WDGoWars jobs queued during the last upload batch. This is
-  // rate-limited internally to at most one short network round-trip per
-  // call, so it never blocks scanning, GPS, or the display.
-  wdgwarsServicePendingJobs();
+  // Drive an in-progress firmware download one bounded step at a time. A
+  // no-op unless the Web UI's "Download & Install Firmware" modal has
+  // started a transfer.
+  fwDownloadTick();
 
   // Scanning — mesh page handles its own logic; skip normal scan path
   if (currentPage == 4) {
@@ -5121,7 +9325,11 @@ void loop() {
     autoPaused = shouldPauseScanning();
     wifi_mode_t m = WiFi.getMode();
     bool apActive = (m == WIFI_AP || m == WIFI_AP_STA);
-    bool allowScan = scanningEnabled && sdOk && !apActive && (userScanOverride || !autoPaused);
+    // A firmware download holding a TLS session open fully stops scanning
+    // (overriding even a user scan override) rather than just throttling
+    // it, so the radio and heap aren't also servicing scan traffic while
+    // the download needs every spare byte of the DMA-capable heap pool.
+    bool allowScan = !fwDownloading && scanningEnabled && sdOk && !apActive && (userScanOverride || !autoPaused);
 #if PIGLET_HAS_BLE
     // ---- BLE scheduling (solo / standalone mode) ----
     // Insert a BLE window every cfg.bleScanInterval seconds, time-sliced with

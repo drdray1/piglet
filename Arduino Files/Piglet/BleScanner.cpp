@@ -108,6 +108,9 @@ void BleScanner::begin() {
   if (!gDedupe)
     gDedupe = new BleDedupe(gMaxResults);
 
+  // init() is a no-op if the Wardrive Go bridge already brought NimBLE up.
+  // Scan callbacks are (re)applied either way so the observer still receives
+  // advertisements while the GATT bridge is advertising.
   NimBLEDevice::init("piglet");
   NimBLEDevice::setPower(ESP_PWR_LVL_P9);
 

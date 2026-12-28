@@ -67,6 +67,10 @@ bool isAllowedDataPath(const String& p) {
   return p.startsWith("/logs/") || p.startsWith("/uploaded/");
 }
 
+bool isHiddenSdEntry(const String& basename) {
+  return basename.length() > 0 && basename[0] == '.';
+}
+
 // ---- SD clock negotiation ----
 // Tries a descending list of SPI clock speeds (fastest first, capped by
 // cfg.sdMaxSpiHz) and returns as soon as one mounts successfully, so the
@@ -108,7 +112,18 @@ bool sdBeginBestClock(uint8_t csPin) {
 static uint32_t sdLastRecoverMs = 0;
 bool sdTryRecover() {
   uint32_t now = millis();
-  if (now - sdLastRecoverMs < 4000) return false;
+  if (now - sdLastRecoverMs < 4000) {
+    // Silently returning false here used to be indistinguishable in the log
+    // from "recovery ran and failed" -- a caller chaining a second recovery
+    // attempt moments after a successful first one (e.g. gzipCompress*ToFile()
+    // retrying its own open-then-compress sequence) would see this as "recovery
+    // failed" and give up, even though the card was already healthy from that
+    // first recovery. Logging the skip makes that distinction visible instead
+    // of looking like an unexplained dead end.
+    Serial.printf("[SD] Recovery skipped (rate-limited, %lums since last attempt)\n",
+                  (unsigned long)(now - sdLastRecoverMs));
+    return false;
+  }
   sdLastRecoverMs = now;
 
   Serial.println("[SD] Attempting SD bus recovery (SD.end + reinit)...");
@@ -200,11 +215,19 @@ bool moveToUploaded(const String& srcPath) {
 
 // ---- Log file ----
 
-// Row limit per CSV file: ~120 bytes/row × 100k = ~12 MB, safely under the
-// WDGoWars 15 MB upload cap. When the limit is reached, the active CSV is
-// closed and a fresh one is opened with proper WiGLE headers.
+// Row limit per CSV file -- a loose secondary safeguard; CSV_MAX_BYTES below
+// is the real, byte-accurate cap that rotation actually relies on.
 static const uint32_t CSV_MAX_ROWS = 100000;
 static uint32_t       csvRowCount  = 0;
+
+// Byte limit per CSV file: rotates well before the Wardrift API's hard
+// 10 MiB (10,485,760-byte) cap on POST /v1/ingest/signals, with roughly 1 MiB
+// of margin to absorb header overhead and the one extra row that can land
+// before rotation is detected on the next call. Also comfortably under the
+// WDGoWars 15 MB cap. Tracked from the actual bytes logFile.println() reports
+// writing, not estimated from row count, so this is an exact guarantee.
+static const uint32_t CSV_MAX_BYTES = 9UL * 1024UL * 1024UL;  // 9 MiB
+static uint32_t       csvByteCount  = 0;
 
 // Sanitise a user-provided device name for safe use in filenames.
 // Keeps alphanumerics, hyphens, underscores; replaces spaces with _;
@@ -293,6 +316,7 @@ bool openLogFile() {
   logFile.println("MAC,SSID,AuthMode,FirstSeen,Channel,Frequency,RSSI,CurrentLatitude,CurrentLongitude,AltitudeMeters,AccuracyMeters,RCOIs,MfgrId,Type");
   logFile.flush();
   csvRowCount = 0;
+  csvByteCount = 0;  // header bytes are negligible against the multi-MB cap
 
   Serial.println("[SD] Log file initialized with WiGLE headers");
   return true;
@@ -332,6 +356,17 @@ bool appendWigleRow(const String& mac, const String& ssid, const String& auth,
                     double lat, double lon, double altM, double accM) {
   if (!sdOk || !logFile) return false;
 
+  // Final backstop: never persist Null Island (0,0), an out-of-range
+  // coordinate, or a non-finite value from corrupted GPS data -- regardless
+  // of what any caller already thinks it validated. See gpsCoordIsValid()
+  // (GPS.cpp). Scanner.cpp's processScanResults() is expected to already
+  // skip calling this at all when it has no trustworthy position, so this
+  // firing is itself a signal something upstream needs a look.
+  if (!gpsCoordIsValid(lat, lon)) {
+    Serial.printf("[SD] appendWigleRow: rejected invalid coordinate (%.6f, %.6f) -- row not written\n", lat, lon);
+    return false;
+  }
+
   // Network whitelist: skip logging any SSID the user has explicitly listed
   // (e.g. their own home/work network). Exact, case-sensitive match against
   // up to 10 configured entries; empty slots are never matched, so a blank
@@ -356,9 +391,12 @@ bool appendWigleRow(const String& mac, const String& ssid, const String& auth,
     if (!gWifiSeen->shouldEmit(bssid, 0)) return false;
   }
 
-  // Rotate CSV before it exceeds the WDGoWars 15 MB upload limit
-  if (csvRowCount >= CSV_MAX_ROWS) {
-    Serial.println("[SD] CSV row limit reached, rotating log file");
+  // Rotate before the file grows past the byte cap (the real Wardrift-size
+  // guarantee) or the loose row-count safeguard, whichever comes first.
+  if (csvByteCount >= CSV_MAX_BYTES || csvRowCount >= CSV_MAX_ROWS) {
+    Serial.printf("[SD] CSV %s limit reached (%u bytes, %u rows), rotating log file\n",
+                  (csvByteCount >= CSV_MAX_BYTES) ? "byte" : "row",
+                  (unsigned)csvByteCount, (unsigned)csvRowCount);
     closeLogFile();
     if (!openLogFile()) return false;
   }
@@ -402,6 +440,7 @@ static bool writeCsvLine(const char* line, size_t len) {
 
   size_t written = logFile.println(line);
   csvRowCount++;
+  csvByteCount += (uint32_t)written;  // 0 on a failed write, so no false accumulation
 
   // Detect silent write failure — if println() returns 0 for a non-empty line,
   // the SD card or file handle is broken. Attempt to reopen the log file once;
@@ -450,6 +489,11 @@ void appendBleRow(const String& bda, const String& name, uint8_t addrType,
                   double lat, double lon, double altM, double accM,
                   const String& serviceUuids, uint16_t mfgrId) {
   if (!sdOk || !logFile) return;
+
+  if (!gpsCoordIsValid(lat, lon)) {
+    Serial.printf("[SD] appendBleRow: rejected invalid coordinate (%.6f, %.6f) -- row not written\n", lat, lon);
+    return;
+  }
 
   // BLE name is matched against the same network whitelist as Wi-Fi SSIDs, the
   // BDA against the MAC blacklist (see Blacklist.h). Both exact match.

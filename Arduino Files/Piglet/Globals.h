@@ -1,5 +1,5 @@
 #pragma once
-#define FIRMWARE_VERSION "v2.635"
+#define FIRMWARE_VERSION "v3.12"
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
@@ -32,8 +32,8 @@ extern bool userScanOverride;
 extern bool autoPaused;
 
 // ---- OLED page system ----
-// 0=Status, 1=Networks, 2=Navigation, 3=Pause, 4=Pig, 5=MeshNode
-static const uint8_t PAGE_COUNT = 6;
+// 0=Status, 1=Networks, 2=Navigation, 3=Pause, 4=Pig, 5=MeshNode, 6=PigWorld
+static const uint8_t PAGE_COUNT = 7;
 extern uint8_t currentPage;
 extern bool statusPagePaused;   // true when user double-pressed to pause on status page
 
@@ -42,6 +42,11 @@ extern uint32_t apStartMs;
 extern bool apClientSeen;
 extern bool apWindowActive;
 extern const uint32_t AP_WINDOW_MS;
+
+// Set by handleRoot() the moment the Web UI's page is loaded -- used by
+// waitForCoreBootWindowOrTimeout() in Piglet.ino to detect that an operator
+// has reached the device during the boot-time Core-mode connect window.
+extern bool webUiClientSeen;
 
 // Extended AP window: triggered when the first client connects during the initial
 // 60 s window. Replaces the 60 s budget with a 5 min rolling timer that the WebUI
@@ -76,6 +81,10 @@ extern int      wigleLastHttpCode;
 // ---- WiGLE constants ----
 extern const char* WIGLE_HOST;
 extern const uint16_t WIGLE_PORT;
+
+// ---- Wardrift constants ----
+extern const char* WARDRIFT_HOST;
+extern const uint16_t WARDRIFT_PORT;
 
 // ---- Optional TLS buffer sizing (no-op for broad core compatibility) ----
 inline void tlsMaybeSetBufferSizes(WiFiClientSecure&, int, int) {}

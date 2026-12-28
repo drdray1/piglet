@@ -4,6 +4,8 @@
 // holds the production parse/lookup/upsert logic.
 #include "doctest.h"
 #include "NodeRole.h"
+#include <string>
+#include <cstdio>
 
 namespace {
 void mkMac(uint8_t first, uint8_t out[6]) {
