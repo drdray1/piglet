@@ -4,6 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Piglet Batch Flasher</title>
+<script>
+(function(){
+  var p = location.pathname;
+  if (!p.endsWith("/") && !/\.html?$/i.test(p)) {
+    location.replace(p + "/" + location.search + location.hash);
+  }
+})();
+</script>
 <meta name="description" content="Flash several Piglet boards at once over USB from the browser.">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>&#x1f437;</text></svg>">
 <style>
@@ -172,7 +180,7 @@
   </div>
 
   <footer>
-    <span><a href="https://github.com/Hamspiced/piglet">github.com/Hamspiced/piglet</a></span>
+    <span><a href="https://github.com/drdray1/piglet">github.com/drdray1/piglet</a></span>
     <span>powered by esptool-js · build __VERSION__</span>
   </footer>
 

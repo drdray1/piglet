@@ -300,6 +300,17 @@ Hold the button for **2 seconds** from any page:
 
 Entering **page 5** automatically starts ESP-Now node mode. Leaving it (single press to advance) automatically restores normal wardriving. See [Running a mesh cluster](#running-a-mesh-cluster) above, or the full walkthrough in [`docs/setup/`](docs/setup/).
 
+## Releases and web flasher
+
+This fork publishes firmware from [`drdray1/piglet` GitHub Releases](https://github.com/drdray1/piglet/releases).
+Self-update and Core-pushed node OTA download `Piglet.ota.bin`,
+`TDongleC5_Piglet.ota.bin`, and `PigletNode.ota.bin` from the latest release
+of **this** repository.
+
+Browser flashing: [https://drdray1.github.io/piglet/](https://drdray1.github.io/piglet/)
+(and [`batch.html`](https://drdray1.github.io/piglet/batch.html)). The Pages
+deploy mirrors release `*.ino.merged.bin` files after a tagged release build.
+
 ## Building Firmware
 
 ### Requirements

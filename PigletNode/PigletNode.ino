@@ -23,7 +23,7 @@
 #include "mbedtls/sha256.h"
 #include "OtaProto.h"
 
-#define FIRMWARE_VERSION "v3.03"
+#define FIRMWARE_VERSION "v3.12"
 
 // ---- BLE wardriving (always on) ----
 // These four headers are byte-identical copies of ../Arduino Files/Piglet/.

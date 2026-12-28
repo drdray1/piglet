@@ -1,7 +1,8 @@
 name: Deploy web flasher
 
 # Publishes web-flasher/ (the esptool-js single-board and batch flashers) to
-# GitHub Pages.
+# GitHub Pages at https://drdray1.github.io/piglet/. No CNAME -- this is a
+# project site, so asset URLs in the flasher stay relative.
 #
 # Firmware itself is built and published to GitHub Releases by
 # release-firmware.yml (Piglet, TDongleC5_Piglet, PigletNode -- all

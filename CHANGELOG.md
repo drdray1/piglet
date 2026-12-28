@@ -25,6 +25,16 @@ Fork-specific notes:
   Scanning pauses during an OTA transfer.
 - **Self-update checks `drdray1/piglet` releases**, not upstream, so an
   on-device update cannot replace this fork's firmware with Hamspiced/piglet.
+- **Release CI installs NimBLE for PigletNode** — this fork's node firmware
+  always scans BLE, so the upstream `needs_ble: false` matrix entry would
+  fail the release build.
+- **PigletNode `FIRMWARE_VERSION` is `v3.12`**, matching the Core. Mesh OTA
+  compares the node's reported version string to the Core's; leaving the
+  node at `v3.03` would flag every freshly flashed node as outdated.
+- **Web flasher is prepared for `https://drdray1.github.io/piglet/`**:
+  upstream `CNAME` removed, GitHub links retargeted, relative asset paths
+  kept, and a trailing-slash redirect added so `/piglet` does not break
+  `firmware/` fetches.
 
 ## v3.12 (2026-12-23)
 

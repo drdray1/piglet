@@ -4,6 +4,17 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Piglet Web Flasher</title>
+<script>
+// GitHub Pages project sites live under /piglet/. A visit to /piglet (no
+// trailing slash) would otherwise resolve relative firmware/ and
+// releases.json URLs against the site root.
+(function(){
+  var p = location.pathname;
+  if (!p.endsWith("/") && !/\.html?$/i.test(p)) {
+    location.replace(p + "/" + location.search + location.hash);
+  }
+})();
+</script>
 <meta name="description" content="Flash the official Piglet wardriving firmware to your ESP32-C5 board straight from the browser.">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>&#x1f437;</text></svg>">
 <style>
@@ -204,7 +215,7 @@ esptool --chip esp32c5 --no-stub \
   </div>
 
   <footer>
-    <span><a href="https://github.com/Hamspiced/piglet">github.com/Hamspiced/piglet</a></span>
+    <span><a href="https://github.com/drdray1/piglet">github.com/drdray1/piglet</a></span>
     <span>powered by esptool-js · <a href="batch.html">batch flasher →</a></span>
     <span>build __VERSION__</span>
   </footer>
@@ -213,7 +224,7 @@ esptool --chip esp32c5 --no-stub \
 import { ESPLoader, Transport } from "https://unpkg.com/esptool-js@0.7.0/bundle.js";
 import { patchEspLoaderForC5, trimFlashImage } from "./c5flash.js";
 
-// Every board Ham ships a flashable release image for (Hamspiced/piglet
+// Every board this fork ships a flashable release image for (drdray1/piglet
 // releases). All are ESP32-C5. To add a board later: ship its
 // *.ino.merged.bin in the release and add one entry here.
 var BOARDS = [

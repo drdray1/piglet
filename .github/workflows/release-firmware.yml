@@ -47,7 +47,7 @@ jobs:
           - name: PigletNode
             sketch_dir: "PigletNode"
             display_lib: none
-            needs_ble: false
+            needs_ble: true
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -71,7 +71,7 @@ jobs:
           arduino-cli lib install "Adafruit BusIO@1.17.4"
           arduino-cli lib install "ArduinoJson@7.4.3"
 
-      - name: Install NimBLE-Arduino (Wardrive Go bridge)
+      - name: Install NimBLE-Arduino (BLE wardriving + Wardrive Go bridge)
         if: matrix.needs_ble
         run: arduino-cli lib install "NimBLE-Arduino@2.5.1"
 
