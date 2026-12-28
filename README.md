@@ -35,6 +35,11 @@ Designed for **[Seeed XIAO ESP32-S3](https://wiki.seeedstudio.com/xiao_esp32s3_g
 - **Screen rotation** — mount the display upside-down and set `rotateScreen180=true` to flip 180°
 - **Auto-start wardriving after uploads** — set `autoStartAfterUpload=true` to disconnect from home Wi-Fi immediately after boot uploads complete and begin scanning without delay
 - **PigletNode** — standalone minimal firmware for XIAO ESP32-C5 that boots directly as a mesh node (no display, GPS, or SD required), scanning Wi-Fi **and** BLE
+- **Wardrive Go BLE bridge** — while on the Mesh Node/Core page, advertise a RocketGod "iosESP" BLE bridge so the Wardrive Go / WarBLE Go phone app can pair and plot APs live. Shares the NimBLE stack with this fork's BLE wardriving observer.
+- **Wardrift uploads** — optional third upload service (`wardriftApiKey`) alongside WiGLE and WDGoWars
+- **Self-update from GitHub Releases** — checks for a newer firmware version at boot and can download/flash over the air (requires the dual-slot `default_8MB` partition scheme)
+- **Core-pushed mesh node OTA updates** — a Core can push a firmware image to connected nodes over ESP-Now
+- **PigWorld companion page** — page 6, after Mesh
 
 
 ## Firmware variants
@@ -88,6 +93,18 @@ name, RSSI, 16-bit service UUIDs, and manufacturer company ID — all GPS-stampe
 
 Tuning and the Core/standalone distinction: [config
 reference](docs/setup/config-reference.md#ble).
+
+### Wardrive Go BLE Bridge
+
+While on the Mesh Node or Core page, Piglet can advertise a RocketGod "iosESP"
+BLE bridge so the **Wardrive Go / WarBLE Go** phone app can pair and plot APs
+live. Enable with `wardriveGoBridge=true` (default off). The bridge is only
+active on that page.
+
+This fork's BLE wardriving observer and the Wardrive Go GATT bridge share one
+NimBLE stack: the observer keeps scanning, the bridge advertises, and leaving
+the Mesh page tears down the bridge without deinitialising NimBLE when BLE
+wardriving is enabled.
 
 ### Filtering what gets logged
 
@@ -262,6 +279,7 @@ design.
 | 3 | **Paused** | Pause icon — scanning fully stopped | ❌ Paused |
 | 4 | **Pig** | Walking pig animation 🐷 | ✅ Active |
 | 5 | **Mesh Node** | ESP-Now link state, coordinator MAC, channel range, Found/Sent counts | ↔ Forwarded via ESP-Now |
+| 6 | **PigWorld** | Mesh-companion animation page | ✅ Active |
 
 ### Double Press — Status Page Only
 
@@ -282,13 +300,26 @@ Hold the button for **2 seconds** from any page:
 
 Entering **page 5** automatically starts ESP-Now node mode. Leaving it (single press to advance) automatically restores normal wardriving. See [Running a mesh cluster](#running-a-mesh-cluster) above, or the full walkthrough in [`docs/setup/`](docs/setup/).
 
+## Releases and web flasher
+
+This fork publishes firmware from [`drdray1/piglet` GitHub Releases](https://github.com/drdray1/piglet/releases).
+Self-update and Core-pushed node OTA download `Piglet.ota.bin`,
+`TDongleC5_Piglet.ota.bin`, and `PigletNode.ota.bin` from the latest release
+of **this** repository.
+
+Browser flashing: [https://drdray1.github.io/piglet/](https://drdray1.github.io/piglet/)
+(and [`batch.html`](https://drdray1.github.io/piglet/batch.html)). The Pages
+deploy mirrors release `*.ino.merged.bin` files after a tagged release build.
+
 ## Building Firmware
 
 ### Requirements
 
 - Arduino IDE 2.x
-- **esp32 by Espressif core v3.x** — core 4.x does not build this firmware
+- **Arduino-ESP32 core v3.3.10** — the version used for official upstream releases. Core 4.x does not build this firmware. Cores **3.3.11 and 3.3.12** break XIAO ESP32-C5 auto-reset on upload.
 - Libraries per [`LIBRARIES.md`](LIBRARIES.md) (NimBLE-Arduino must be **2.x**)
+- **PSRAM enabled**
+- Partition scheme **`8M with spiffs (3MB APP/1.5MB SPIFFS)`** / `default_8MB` if you want OTA self-update. Huge APP still builds, but a board on Huge APP cannot receive OTA until it is reflashed with a dual-slot scheme.
 
 Board selection, partition scheme, and PSRAM settings differ per variant and are
 the most common cause of a failed build. Each [setup
@@ -308,21 +339,14 @@ Fix it in one of two ways:
 | | |
 |---|---|
 | **Switch the board profile** | The `XIAO_*` profiles map to larger layouts (3 MB app). For the **T-Dongle C5**, select **`XIAO_ESP32C5`** — despite the name it is the profile that fits, and the sketch has a hardcoded pinmap so nothing board-specific comes from the choice. |
-| **Raise the partition scheme** | **Tools → Partition Scheme → `Huge APP (3MB No OTA/1MB SPIFFS)`** |
+| **Raise the partition scheme** | **Tools → Partition Scheme → `Huge APP (3MB No OTA/1MB SPIFFS)`**, or **`8M with spiffs (3MB APP/1.5MB SPIFFS)`** if you want OTA |
 
 Which targets need it:
 
-| Firmware | Board target | Default | With Huge APP |
-|---|---|---|---|
-| Piglet | `XIAO_ESP32S3` | ✅ 44% | — |
-| Piglet | `XIAO_ESP32C5` | ✅ 54% | — |
-| Piglet | `XIAO_ESP32C6` | ❌ **133%** | ✅ 55% |
-| Piglet | `XIAO_ESP32C3` | ❌ **121%** | ✅ 50% |
-| T-Dongle C5 | `XIAO_ESP32C5` | ✅ 52% | — |
-| T-Dongle C5 | `ESP32C5 Dev Module` | ❌ **135%** | ✅ 56% |
-| PigletNode | `XIAO_ESP32C5` | ✅ 41% | — |
-| PigletNode | `ESP32C5 Dev Module` | ❌ **106%** | ✅ 44% |
-| Waveshare C6 | `ESP32C6 Dev Module` | ❌ **100%** | ✅ 42% |
+Verified on 2026-12-28 at v3.12 with esp32 core 3.3.10. See the
+[setup build matrix](docs/setup/README.md#verified-build-matrix) for the
+current flash/RAM figures. C6, C3, and Waveshare still need a 3 MB app
+partition (Huge APP or an 8 MB dual-slot scheme).
 
 Confirm it worked by checking the reported ceiling — you want
 `Maximum is 3342336 bytes`, not `Maximum is 1310720 bytes`. If it still reads

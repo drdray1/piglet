@@ -8,6 +8,8 @@
 // optional inline '# label': blacklistMac=AA:BB:CC:DD:EE:FF  # My phone.
 #include "doctest.h"
 #include "Blacklist.h"
+#include <string>
+#include <cstdio>
 
 TEST_CASE("parseMacLoose: bare 12-hex, colon and dash forms; rejects bad length/chars") {
   uint8_t m[6];

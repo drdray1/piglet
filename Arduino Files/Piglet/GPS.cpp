@@ -7,15 +7,15 @@
 
 GpsFix captureGpsFix() {
   GpsFix g{0, 0, 0, 0};
-  if (gpsHasFix) {
+  if (gpsHasFix && gpsCoordIsValid(gps.location.lat(), gps.location.lng())) {
     g.lat  = gps.location.lat();
     g.lon  = gps.location.lng();
     g.altM = gps.altitude.isValid() ? gps.altitude.meters() : 0.0;
     g.accM = gps.hdop.isValid()     ? gps.hdop.hdop()       : 0.0;
     // lastLat/lastLon is maintained by loop() — no update here.
-  } else if (lastGpsValid && (millis() - lastGpsValidMs) <= GPS_CACHE_MAX_MS) {
-    // Use last-known position (quality-gated, 3-min expiry) until fix returns,
-    // so rows aren't stamped at 0,0 (null island).
+  } else if (lastGpsValid && (millis() - lastGpsValidMs) <= GPS_CACHE_MAX_MS &&
+             gpsCoordIsValid(lastLat, lastLon)) {
+    // Use last-known position (quality-gated, 3-min expiry) until fix returns.
     g.lat = lastLat; g.lon = lastLon; g.altM = lastAlt; g.accM = lastAcc;
   }
   return g;
@@ -73,6 +73,16 @@ double headingSmoothedDeg() {
   // atan2(y, x) where y=sin sum, x=cos sum
   double ang = atan2((double)headingSinSum, (double)headingCosSum) * (180.0 / M_PI);
   return normDeg360(ang);
+}
+
+// ---- Coordinate validation ----
+
+bool gpsCoordIsValid(double lat, double lon) {
+  if (!isfinite(lat) || !isfinite(lon)) return false;
+  if (lat < -90.0 || lat > 90.0) return false;
+  if (lon < -180.0 || lon > 180.0) return false;
+  if (lat == 0.0 && lon == 0.0) return false;  // Null Island / no-fix sentinel
+  return true;
 }
 
 // ---- Time helpers ----

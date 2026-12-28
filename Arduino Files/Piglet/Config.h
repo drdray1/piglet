@@ -29,6 +29,16 @@ struct Config {
   // Leave empty to disable WDGoWars uploads.
   String wdgwarsApiKey;
 
+  // Wardrift API key (wdk_...) from wardrift.net, sent as "X-API-Key".
+  // The CSV file is uploaded as-is (raw body, Content-Type: text/csv,
+  // X-File-Name header) to POST /v1/ingest/signals -- no multipart wrapper
+  // and no parsing needed. This endpoint caps files at 10 MiB; larger CSVs
+  // are skipped for Wardrift but still attempted on WDGoWars/WiGLE, which
+  // have higher limits. If set, CSVs are uploaded to Wardrift AFTER
+  // WDGoWars but BEFORE WiGLE at every boot (2nd in the chain). Leave empty
+  // to disable Wardrift uploads.
+  String wardriftApiKey;
+
   // Optional device name — appended to WiGLE CSV header and filename so
   // multiple Piglets uploading to the same account can be distinguished.
   // E.g. deviceName=rover1  →  device=Piglet-rover1  /  rover1_Piglet_WiGLE_....csv
@@ -108,6 +118,38 @@ struct Config {
   // match. Empty slots are ignored. Applies to both local scanning and
   // mesh-forwarded records written by this device, and to BLE device names.
   String ssidWhitelist[10];
+
+  // Wardrive Go / WarBLE Go BLE bridge. When true, the Mesh Node/Core page
+  // (and only that page) advertises a RocketGod "iosESP" BLE bridge so the
+  // Wardrive Go / WarBLE Go phone app can pair and plot APs live: Node pushes
+  // its own scan finds + GPS, Core pushes every node-forwarded AP + its own
+  // GPS. Started/stopped from enterNodeMode()/exitNodeMode()/enterCoreMode()/
+  // exitCoreMode() in MeshNode.cpp. Default off.
+  bool wardriveGoBridge = false;
+
+  // When true: a headless PigletNode (PIGLET_BOARD_NODE, no display/buttons
+  // of its own) that connects to this Core running older firmware is
+  // automatically pushed the staged /Firmware/PigletNode.ota.bin image over
+  // ESP-NOW, with no on-device confirmation (there's no screen to confirm
+  // on). Retried at most once per node per session -- see autoUpdateAttempted
+  // in MeshNode.cpp. XIAO-based nodes (Piglet/TDongleC5_Piglet) are never
+  // auto-pushed; they always get the on-screen "Update Nodes through Core?"
+  // confirm prompt instead. CAUTION: repeated OTA writes are ordinary flash
+  // wear on the node's own partitions, not the Core's SD card -- but a Core
+  // actively pushing updates benefits from a card rated for sustained writes;
+  // 16GB+ is recommended. Default off.
+  bool autoUpdateHeadlessNodes = false;
+
+  // When true (default): CSVs are gzip-compressed before upload to WiGLE
+  // (one combined/merged archive per batch) and WDGoWars (each file
+  // individually compressed, since it cannot accept a multi-file archive).
+  // Wardrift uploads are ALWAYS sent uncompressed regardless of this
+  // setting -- its /v1/ingest/signals endpoint does not honor
+  // Content-Encoding: gzip (confirmed in the field: a gzip body comes back
+  // HTTP 400 "file did not contain supported signal rows"). Escape hatch in
+  // case WiGLE/WDGoWars ever reject the gzip framing too -- flip off to
+  // fall back to plain uncompressed uploads for those without a rebuild.
+  bool gzipUploads = true;
 };
 
 const PinMap& detectPinsByChip();

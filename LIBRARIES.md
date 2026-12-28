@@ -25,11 +25,11 @@ built in and `bleEnabled` only gates it at runtime.)
 |---|---|---|
 | LovyanGFX | lovyan03 | ST7789 panel driver for `waveshareDisplayMiniPiglet/`. Not used by any other firmware; without it that sketch fails with `fatal error: LovyanGFX.hpp: No such file or directory`. |
 
-## BLE wardriving (only for `bleEnabled=true` builds)
+## BLE (wardriving and Wardrive Go bridge)
 
 | Library | Author | Version | Notes |
 |---|---|---|---|
-| NimBLE-Arduino | h2zero | **2.1.x** | Passive BLE observer. Not needed when `bleEnabled=false` — the firmware compiles and runs without it as long as the BLE code paths are not enabled by the board's BT support. |
+| NimBLE-Arduino | h2zero | **2.x** (releases use 2.5.1) | Passive BLE observer **and** the Wardrive Go GATT bridge. Required at compile time on BT-capable chips even when `bleEnabled=false`, because `PIGLET_HAS_BLE` keys off `CONFIG_BT_ENABLED`. |
 
 NimBLE-Arduino 2.x is required (the API differs from 1.x — time parameters are in
 milliseconds, `onResult` takes a `const NimBLEAdvertisedDevice*`). The default

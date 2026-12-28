@@ -5,6 +5,7 @@
 #include "SDUtils.h"
 #include "MeshNode.h"
 #include "BleScanner.h"
+#include "FirmwareUpdate.h"
 #include <math.h>
 
 // BLE count to show on the Status / Networks pages, picked by mode:
@@ -33,14 +34,18 @@ static const char* SPLASH_SLOGANS[] = {
   "Makin' Bacon",
   "Magic Smoke..",
   "Ahhhhhhhhhhhhh",
-  "BOSH",
+  "Birds aren't Real",
   "Oink Oink Oink",
   "T5577's are Blank",
-  "Love your Face",
-  "NFC Propaganda",
-  "Maker Propaganda",
+  "The Cake is a Lie",
+  "Defcon35 is Canceled",
+  "Pigs CAN Fly",
   "Pigs R Friends",
+  "Wake Up Neo",
   "Ham Wuz Here",
+  "Follow The Rabbit",
+  "Daves not Here",
+  "There is no Spoon"
 };
 static const size_t SPLASH_SLOGAN_COUNT = sizeof(SPLASH_SLOGANS) / sizeof(SPLASH_SLOGANS[0]);
 
@@ -471,6 +476,75 @@ static void drawPageStatus(float speedValue) {
   display.clearDisplay();
   display.setTextColor(SSD1306_WHITE);
 
+  // ---- On-device firmware update flow -- full-screen takeover, same idiom
+  // as the "uploading" overlay below. Entirely OLED/button driven: no
+  // browser needs to be open for any of this, which matters here since the
+  // download's TLS session is already fighting for a very narrow slice of
+  // DMA-capable heap -- Web UI polling traffic would otherwise compete for
+  // the same shared WiFi buffer pool at exactly the wrong moment.
+  if (fwDownloading || fwInstalling) {
+    display.setTextSize(2);
+    display.setCursor(0, 0);
+    display.print(fwInstalling ? "Installing" : "Updating");
+    display.setTextSize(1);
+    display.drawFastHLine(0, OLED_YELLOW_H - 1, OLED_W, SSD1306_WHITE);
+
+    int y = OLED_YELLOW_H + 2;
+    display.setCursor(0, y);
+    String stage = fwDownloadStage;
+    if (stage.length() > 21) {
+      display.println(stage.substring(0, 21));
+      y += 10;
+      display.setCursor(0, y);
+      display.println(stage.substring(21, (size_t)stage.length() > 42 ? 42 : stage.length()));
+    } else {
+      display.println(stage);
+    }
+    y += 12;
+
+    if (fwDownloadTotalBytes > 0) {
+      float pct = (float)fwDownloadedBytes / (float)fwDownloadTotalBytes;
+      oledProgressBar(0, y, 128, 10, pct);
+      y += 12;
+      display.setCursor(0, y);
+      display.print((int)(pct * 100));
+      display.print("%");
+    }
+    display.display();
+    return;
+  }
+
+  if (fwDownloaded) {
+    display.setTextSize(2);
+    display.setCursor(0, 0);
+    display.print("Update");
+    display.setTextSize(1);
+    display.drawFastHLine(0, OLED_YELLOW_H - 1, OLED_W, SSD1306_WHITE);
+    display.setCursor(0, OLED_YELLOW_H + 2);
+    display.println("Download complete!");
+    display.println();
+    display.println("Press button to");
+    display.println("restart & install.");
+    display.display();
+    return;
+  }
+
+  if (fwUpdateAvailable) {
+    display.setTextSize(2);
+    display.setCursor(0, 0);
+    display.print("Update!");
+    display.setTextSize(1);
+    display.drawFastHLine(0, OLED_YELLOW_H - 1, OLED_W, SSD1306_WHITE);
+    display.setCursor(0, OLED_YELLOW_H + 2);
+    display.print("New version: ");
+    display.println(fwAvailableVersion);
+    display.println();
+    display.println("Press button to");
+    display.println("download.");
+    display.display();
+    return;
+  }
+
   // ----- Yellow band header (0..15) -----
   display.setTextSize(2);
   display.setCursor(0, 0);
@@ -483,8 +557,14 @@ static void drawPageStatus(float speedValue) {
       display.print("Uploading");
     display.setTextSize(1);
   } else {
-    // Match the real scan eligibility logic from loop()
-    bool allowScan = scanningEnabled && sdOk && (userScanOverride || !autoPaused);
+    // allowScanForOled is computed in loop() from the actual page-aware scan
+    // eligibility logic (scanningEnabled/sdOk/AP-active/userScanOverride-or-
+    // autoPaused, AND -- on this page -- statusPagePaused). Reuse it here
+    // instead of recomputing a separate local copy: a prior local copy of
+    // this formula omitted statusPagePaused entirely, so double-pressing to
+    // pause on this page left the glyph stuck on PLAY even though scanning
+    // was actually paused.
+    bool allowScan = allowScanForOled;
 
     display.print("Status:");
 
@@ -927,6 +1007,7 @@ void updateOLED(float speedValue) {
     case 3:  drawPagePaused();               break;
     case 4:  /* pig handled by pigAnimTick in loop() */ break;
     case 5:  drawPageMeshNode();             break;
+    case 6:  /* PigWorld handled by pigWorldTick() in loop() */ break;
     default: drawPageStatus(speedValue);     break;
   }
 }

@@ -33,7 +33,8 @@ defaults to a 4 MB layout with only a **1.25 MB** app partition, and this
 firmware is ~1.75 MB with BLE compiled in — it will fail to link with
 *"text section exceeds available space"*.
 
-If you prefer `ESP32C5 Dev Module`, set **Tools → Partition Scheme → Huge APP**.
+If you prefer `ESP32C5 Dev Module`, set **Tools → Partition Scheme → Huge APP**
+(builds, but no OTA) or **`8M with spiffs (3MB APP/1.5MB SPIFFS)`** (OTA-capable).
 
 Verified against real hardware: ESP32-C5 rev v1.0 with 16 MB flash. Writing the
 8 MB layout to a 16 MB chip is fine — the remainder is simply unused. (Flash

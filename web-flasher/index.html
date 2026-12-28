@@ -1,0 +1,518 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Piglet Web Flasher</title>
+<script>
+// GitHub Pages project sites live under /piglet/. A visit to /piglet (no
+// trailing slash) would otherwise resolve relative firmware/ and
+// releases.json URLs against the site root.
+(function(){
+  var p = location.pathname;
+  if (!p.endsWith("/") && !/\.html?$/i.test(p)) {
+    location.replace(p + "/" + location.search + location.hash);
+  }
+})();
+</script>
+<meta name="description" content="Flash the official Piglet wardriving firmware to your ESP32-C5 board straight from the browser.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>&#x1f437;</text></svg>">
+<style>
+  *,*::before,*::after{box-sizing:border-box}
+  :root{
+    --bg:#0a0e13; --card:#111820; --text:#e2eaf4; --muted:#8899ab;
+    --border:#1e2a3a; --input:#0c1219; --inputBorder:#243044;
+    --accent:#2dd4bf; --accentDim:rgba(45,212,191,.15);
+    --primary:#2dd4bf; --primaryText:#0a0e13;
+    --danger:#fb7185; --warn:#fbbf24; --warnDim:rgba(251,191,36,.12);
+  }
+  html{color-scheme:dark}
+  body{
+    font-family:system-ui,-apple-system,sans-serif;
+    margin:0 auto;padding:16px;max-width:680px;
+    background:var(--bg);color:var(--text);line-height:1.5;
+  }
+
+  .header{display:flex;align-items:center;gap:10px;margin-bottom:16px;padding-bottom:12px;border-bottom:1px solid var(--border)}
+  .header .logo{font-size:28px;line-height:1}
+  .header h1{font-size:20px;font-weight:700;margin:0}
+  .header .sub{font-size:12px;color:var(--muted);margin:0}
+  .header h1 .tag{font-size:11px;font-weight:600;color:var(--accent);background:var(--accentDim);border:1px solid rgba(45,212,191,.35);padding:2px 7px;border-radius:999px;vertical-align:middle;margin-left:7px;letter-spacing:.3px;white-space:nowrap}
+
+  .card{border:1px solid var(--border);border-radius:12px;padding:14px;margin:12px 0;background:var(--card)}
+  .card h3{margin:0 0 10px 0;font-size:13px;font-weight:600;text-transform:uppercase;letter-spacing:.5px;color:var(--muted)}
+  a{color:var(--accent);text-decoration:none}
+  a:hover{text-decoration:underline}
+  code{background:var(--input);padding:2px 6px;border-radius:5px;border:1px solid var(--border);font-size:12px}
+  .muted{color:var(--muted)}
+
+  /* requirement pills */
+  .statusGrid{display:flex;flex-wrap:wrap;gap:6px}
+  .pill{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--border);border-radius:999px;padding:5px 11px;font-size:12px;font-weight:500;background:var(--input)}
+  .pill .dot{width:7px;height:7px;border-radius:50%;background:var(--accent);flex-shrink:0}
+  .pill.warn{border-color:rgba(251,191,36,.3);background:var(--warnDim)} .pill.warn .dot{background:var(--warn)}
+
+  /* board / version selectors */
+  label.lbl{display:block;font-size:11px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.5px;margin:0 0 6px}
+  label.lbl.spaced{margin-top:12px}
+  select{
+    appearance:none;width:100%;cursor:pointer;
+    background:var(--input);color:var(--text);
+    border:1px solid var(--inputBorder);border-radius:8px;
+    padding:11px 36px 11px 12px;font:600 14px system-ui,sans-serif;
+    background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath fill='%238899ab' d='M1 1l5 5 5-5'/%3E%3C/svg%3E");
+    background-repeat:no-repeat;background-position:right 13px center;
+  }
+  select:focus{outline:none;border-color:var(--accent)}
+  select:disabled{opacity:.55;cursor:not-allowed}
+
+  .chips{display:flex;gap:5px;flex-wrap:wrap;margin:12px 0 0}
+  .chip{font-size:10px;font-weight:600;letter-spacing:.3px;padding:3px 8px;border-radius:999px;background:var(--input);border:1px solid var(--border);color:var(--muted);text-transform:uppercase}
+  .chip.a{color:var(--accent);border-color:rgba(45,212,191,.35)}
+  .desc{color:var(--muted);font-size:12.5px;margin:10px 0 0}
+
+  .notes{font-size:12.5px;color:var(--text);margin-top:4px;max-height:280px;overflow:auto;padding-right:4px}
+  .notes .mdH{font-weight:700;color:var(--accent);text-transform:uppercase;font-size:11px;letter-spacing:.4px;margin:10px 0 4px}
+  .notes .mdH:first-child{margin-top:0}
+  .notes .mdLi{margin:4px 0;padding-left:2px}
+  .notes b{color:var(--text)}
+  .notes code{background:var(--input);padding:1px 5px;border-radius:4px;border:1px solid var(--border);font-size:11px}
+
+  button.flash{
+    cursor:pointer;width:100%;padding:11px 14px;border-radius:8px;margin-top:14px;
+    border:1px solid var(--primary);background:var(--primary);color:var(--primaryText);
+    font:600 14px system-ui,sans-serif;transition:filter .1s;
+  }
+  button.flash:hover{filter:brightness(1.08)} button.flash:active{transform:translateY(1px)}
+  button.flash:disabled{opacity:.6;cursor:not-allowed}
+  .unsupported{color:var(--danger);font-size:12px}
+
+  .check{display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--muted);margin-top:12px;cursor:pointer}
+  .check input{width:15px;height:15px;accent-color:var(--accent)}
+
+  .bar{height:7px;border-radius:999px;background:var(--input);border:1px solid var(--border);overflow:hidden;margin-top:14px}
+  .bar i{display:block;height:100%;width:0;background:var(--accent);transition:width .18s ease}
+  .st{display:flex;justify-content:space-between;gap:8px;font-size:11.5px;color:var(--muted);margin-top:7px}
+  .st .state{font-weight:600}
+  .progress.ok .state{color:var(--accent)}
+  .progress.err .bar i{background:var(--danger)} .progress.err .state{color:var(--danger)}
+  .progress.run .state{color:var(--accent)}
+
+  .alt{display:flex;gap:14px;flex-wrap:wrap;font-size:12px;margin-top:12px}
+  details{border-top:1px solid var(--border);padding-top:10px;margin-top:12px}
+  details.log{border-top:0;padding-top:0;margin-top:10px}
+  summary{cursor:pointer;color:var(--muted);font-size:12px;list-style:none}
+  summary::-webkit-details-marker{display:none}
+  summary::before{content:"▸ ";color:var(--accent)}
+  details[open] summary::before{content:"▾ "}
+  pre{background:var(--input);border:1px solid var(--border);border-radius:7px;padding:11px;overflow:auto;font-size:12px;color:var(--text);margin:9px 0 0;font-family:ui-monospace,Menlo,Consolas,monospace}
+  pre .c{color:var(--muted)}
+  details.log pre{max-height:150px;font-size:11px;white-space:pre-wrap}
+
+  footer{margin-top:20px;padding-top:12px;border-top:1px solid var(--border);color:var(--muted);font-size:12px;display:flex;gap:14px;flex-wrap:wrap;justify-content:space-between}
+
+  .modalOverlay{position:fixed;inset:0;background:rgba(5,8,12,.72);backdrop-filter:blur(2px);display:none;align-items:center;justify-content:center;z-index:50;padding:16px}
+  .modal{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:18px;max-width:380px;width:100%;box-shadow:0 20px 60px rgba(0,0,0,.5)}
+  .modalHead{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:4px}
+  .modalHead span{font-size:14px;font-weight:700}
+  .modalClose{display:none;border:0;background:transparent;color:var(--muted);font-size:20px;line-height:1;cursor:pointer;padding:2px 8px;border-radius:6px;flex-shrink:0}
+  .modalClose:hover{color:var(--text);background:var(--input)}
+  .doneNote{display:none;text-align:center;margin-top:8px}
+  .doneNote .doneIcon{width:42px;height:42px;border-radius:50%;background:var(--accentDim);color:var(--accent);font-size:22px;font-weight:700;display:flex;align-items:center;justify-content:center;margin:4px auto 10px}
+  .doneNote p{margin:6px 0;font-size:13px}
+  .doneNote p b{color:var(--text)}
+  .modalBtn{display:none;cursor:pointer;width:100%;padding:10px 14px;border-radius:8px;margin-top:14px;border:1px solid var(--primary);background:var(--primary);color:var(--primaryText);font:600 13.5px system-ui,sans-serif}
+</style>
+</head>
+<body>
+
+  <div class="header">
+    <div class="logo">&#x1f437;</div>
+    <div>
+      <h1>Piglet Web Flasher <span class="tag">official</span></h1>
+      <p class="sub">Flash Piglet firmware over USB &mdash; no IDE, no toolchain</p>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>Before you start</h3>
+    <div class="statusGrid">
+      <span class="pill"><span class="dot"></span>Chrome or Edge (desktop)</span>
+      <span class="pill"><span class="dot"></span>Data USB cable</span>
+      <span class="pill"><span class="dot"></span>Plugged in directly, no hub</span>
+      <span class="pill warn"><span class="dot"></span>No port? install CP210x / CH343 driver</span>
+    </div>
+    <p class="muted" style="font-size:12.5px;margin:10px 0 0">
+      Flashing a whole batch? <a href="batch.html">Flash several boards at once &rarr;</a>
+    </p>
+    <p class="muted" style="font-size:12.5px;margin:6px 0 0">
+      Only firmware v3.0 and newer is offered here &mdash; earlier releases used an incompatible partition layout.
+    </p>
+  </div>
+
+  <div class="card">
+    <h3>Flash a board</h3>
+
+    <label class="lbl" for="board">Board</label>
+    <select id="board" aria-label="Board to flash"></select>
+
+    <label class="lbl spaced" for="relVersion">Firmware version</label>
+    <select id="relVersion" aria-label="Firmware release to flash">
+      <option value="">Latest</option>
+    </select>
+
+    <div class="chips" id="chips"></div>
+    <p class="desc" id="desc"></p>
+
+    <details open>
+      <summary>Release notes</summary>
+      <div class="notes" id="notes"><span class="muted">Loading…</span></div>
+    </details>
+
+    <button class="flash" id="installBtn">&#9654; Install</button>
+    <p class="unsupported" id="unsupportedMsg" style="display:none">Open in Chrome or Edge (desktop) to flash.</p>
+    <label class="check"><input type="checkbox" id="eraseAll"> Erase entire flash before writing (slower; wipes saved settings)</label>
+
+    <div class="alt">
+      <a id="dl" href="#" download>Download .bin</a>
+    </div>
+
+    <details>
+      <summary>C5 note &mdash; flash from a terminal if the browser still fails</summary>
+<pre><span class="c"># Install already drives the ESP32-C5's ROM bootloader directly</span>
+<span class="c"># (--no-stub mode) for reliability, with up to 3 automatic retries.</span>
+<span class="c"># If it still fails, flash with esptool instead:</span>
+esptool --chip esp32c5 --no-stub \
+  write-flash 0x0 <span id="cmdbin">Piglet.ino.merged.bin</span></pre>
+      <p class="muted" style="font-size:12px;margin:9px 0 0">
+        If a later Arduino IDE/esptool upload fails to connect, hold <b style="color:var(--text)">BOOT</b>,
+        tap <b style="color:var(--text)">RESET</b>, release BOOT, then try again.
+      </p>
+    </details>
+  </div>
+
+  <div class="modalOverlay" id="installOverlay">
+    <div class="modal">
+      <div class="modalHead">
+        <span id="modalTitle">Installing…</span>
+        <button class="modalClose" id="modalCloseBtn" aria-label="Close" title="Close">&times;</button>
+      </div>
+      <div class="progress" id="progress">
+        <div class="bar"><i id="barI"></i></div>
+        <div class="st"><span class="state" id="stateText">Ready</span><span id="pctText"></span></div>
+        <details class="log" id="logDetails" style="display:none">
+          <summary>log</summary>
+          <pre id="logPre"></pre>
+        </details>
+      </div>
+      <div class="doneNote" id="doneNote">
+        <div class="doneIcon">&#10003;</div>
+        <p><b>Flash complete.</b></p>
+        <p>Unplug the Piglet from USB, then plug it back in (or power-cycle it) to boot the new firmware.</p>
+      </div>
+      <button class="modalBtn" id="modalDoneBtn">Close</button>
+    </div>
+  </div>
+
+  <footer>
+    <span><a href="https://github.com/drdray1/piglet">github.com/drdray1/piglet</a></span>
+    <span>powered by esptool-js · <a href="batch.html">batch flasher →</a></span>
+    <span>build __VERSION__</span>
+  </footer>
+
+<script type="module">
+import { ESPLoader, Transport } from "https://unpkg.com/esptool-js@0.7.0/bundle.js";
+import { patchEspLoaderForC5, trimFlashImage } from "./c5flash.js";
+
+// Every board this fork ships a flashable release image for (drdray1/piglet
+// releases). All are ESP32-C5. To add a board later: ship its
+// *.ino.merged.bin in the release and add one entry here.
+var BOARDS = [
+  {
+    value: "xiao_c5",
+    label: "Flash Piglet",
+    bin:    "Piglet.ino.merged.bin",
+    chips:  ["ESP32-C5","8 MB","GPS","dual-band"],
+    desc:   "Piglet Core — GPS, SD, WiGLE logging, mesh. Dual-band 2.4/5 GHz Wi-Fi."
+  },
+  {
+    value: "pigletnode_c5",
+    label: "PigletNode C5 — mesh node",
+    bin:    "PigletNode.ino.merged.bin",
+    chips:  ["ESP32-C5","4 MB","mesh node"],
+    desc:   "Headless ESP-NOW mesh node — boots straight into node mode. Dual-band, no display."
+  },
+  {
+    value: "tdongle_c5",
+    label: "LilyGo T-Dongle C5",
+    bin:    "TDongleC5_Piglet.ino.merged.bin",
+    chips:  ["ESP32-C5","8 MB","0.96\" TFT"],
+    desc:   "USB-A dongle — 0.96\" ST7735 TFT, APA102 LED, GPS, SD, dual-band."
+  }
+];
+// Same-origin, mirrored here from GitHub Releases by build-and-deploy.yml.
+// Deliberately NOT the GitHub releases URL directly: esptool-js fetch()es
+// these bytes in-browser to flash them, and GitHub's release-asset CDN
+// doesn't send CORS headers for cross-origin fetch() (only for normal
+// browser downloads), which fails as "Failed to fetch".
+//
+// "firmware/<bin>" (no subfolder) is always the latest release -- mirrored
+// there directly by build-and-deploy.yml as a fallback that doesn't depend
+// on releases.json loading. "firmware/<tag>/<bin>" addresses a specific
+// past release once a tag is picked from the version dropdown below.
+var RELEASE = "firmware/";
+
+// Populated from releases.json: [{tag, versions, notes}, ...], newest first.
+// Empty until that fetch resolves -- the page still works for "Latest" in
+// the meantime (and indefinitely, if the fetch fails) via the plain
+// RELEASE + bin path above.
+var RELEASES = [];
+var currentTag = ""; // "" = latest (the un-suffixed path); else a specific tag
+
+function releaseByTag(tag){
+  return RELEASES.filter(function(r){ return r.tag === tag; })[0] || null;
+}
+
+// Defense in depth: build-and-deploy.yml already never mirrors/lists a
+// pre-v3.0 release (the huge_app -> default_8MB partition-scheme change
+// means flashing one over an already-v3.0+ board would downgrade its
+// partition table), but guard against a stale cached releases.json too --
+// never add a sub-3.0 tag as a selectable option.
+function majorOf(tag){
+  var m = /^v?(\d+)\./.exec(String(tag || "").trim());
+  return m ? parseInt(m[1], 10) : null;
+}
+var MIN_FLASHABLE_MAJOR = 3;
+
+// Tiny, trusted-content-only Markdown -> HTML for CHANGELOG.md excerpts
+// (### headings, - bullets, **bold**, `code`). Not a general sanitizer --
+// fine here since the source is always our own repo's CHANGELOG.md, never
+// user input.
+function mdToHtml(md){
+  if(!md) return '<span class="muted">No notes recorded for this version.</span>';
+  var esc = function(s){ return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); };
+  var html = esc(md).split("\n").map(function(line){
+    var h = line.match(/^###\s+(.*)/);
+    if(h) return '<div class="mdH">'+h[1]+'</div>';
+    var li = line.match(/^-\s+(.*)/);
+    if(li) return '<div class="mdLi">• '+li[1]+'</div>';
+    if(!line.trim()) return '';
+    return '<div>'+line+'</div>';
+  }).join("");
+  return html.replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/`([^`]+)`/g, '<code>$1</code>');
+}
+
+var boardSel = document.getElementById("board");
+BOARDS.forEach(function(b){
+  var o = document.createElement("option");
+  o.value = b.value; o.textContent = b.label;
+  boardSel.appendChild(o);
+});
+
+var verSel  = document.getElementById("relVersion");
+var chips   = document.getElementById("chips");
+var desc    = document.getElementById("desc");
+var notesEl = document.getElementById("notes");
+var dl      = document.getElementById("dl");
+var cmdbin  = document.getElementById("cmdbin");
+var current = BOARDS[0];
+
+function binUrl(b){ return RELEASE + (currentTag ? currentTag + "/" : "") + b.bin; }
+
+function render(){
+  var b = current;
+  var rel = currentTag ? releaseByTag(currentTag) : (RELEASES[0] || null);
+  var ver = rel && rel.versions ? rel.versions[b.value] : null;
+  var verChip = ver ? '<span class="chip a">'+ver+'</span>' : '';
+  chips.innerHTML = verChip + b.chips.map(function(c,i){
+    return '<span class="chip'+((!verChip && i===0)?' a':'')+'">'+c+'</span>';
+  }).join("");
+  desc.textContent = b.desc;
+  dl.setAttribute("href", binUrl(b));
+  cmdbin.textContent = b.bin;
+  notesEl.innerHTML = rel ? mdToHtml(rel.notes)
+    : (RELEASES.length ? '<span class="muted">No notes recorded for this version.</span>'
+                        : '<span class="muted">Loading…</span>');
+}
+
+boardSel.addEventListener("change", function(){
+  var b = BOARDS.filter(function(x){ return x.value === boardSel.value; })[0];
+  if(b){ current = b; render(); }
+});
+verSel.addEventListener("change", function(){
+  currentTag = verSel.value;
+  render();
+});
+
+render(); // default to the first board, "Latest", before releases.json loads
+
+// Fetch the release index (per-board versions + changelog excerpt for the
+// last several releases) and populate the version dropdown. Best-effort: if
+// this fails (offline, older deploy predating releases.json), "Latest"
+// keeps working via the plain RELEASE + bin path above -- only picking a
+// specific past version requires this to have loaded.
+fetch("releases.json", {cache:"no-store"})
+  .then(function(r){ return r.ok ? r.json() : []; })
+  .then(function(list){
+    RELEASES = (list || []).filter(function(r){
+      var maj = majorOf(r.tag);
+      return maj !== null && maj >= MIN_FLASHABLE_MAJOR;
+    });
+    RELEASES.forEach(function(r, i){
+      var o = document.createElement("option");
+      o.value = r.tag;
+      o.textContent = r.tag + (i===0 ? " (latest)" : "");
+      verSel.appendChild(o);
+    });
+    render();
+  })
+  .catch(function(){ render(); });
+
+// ---- flashing engine (same esptool-js engine as batch.html, one device) ----
+var installBtn     = document.getElementById("installBtn");
+var unsupportedMsg = document.getElementById("unsupportedMsg");
+var eraseChk       = document.getElementById("eraseAll");
+var installOverlay = document.getElementById("installOverlay");
+var modalTitle     = document.getElementById("modalTitle");
+var modalCloseBtn  = document.getElementById("modalCloseBtn");
+var modalDoneBtn   = document.getElementById("modalDoneBtn");
+var doneNote       = document.getElementById("doneNote");
+var progress       = document.getElementById("progress");
+var barI           = document.getElementById("barI");
+var stateText      = document.getElementById("stateText");
+var pctText        = document.getElementById("pctText");
+var logDetails     = document.getElementById("logDetails");
+var logPre         = document.getElementById("logPre");
+
+function closeInstallModal(){ installOverlay.style.display = "none"; }
+modalCloseBtn.addEventListener("click", closeInstallModal);
+modalDoneBtn.addEventListener("click", closeInstallModal);
+
+if (!("serial" in navigator)) {
+  installBtn.style.display = "none";
+  unsupportedMsg.style.display = "";
+}
+
+var binCache = new Map(); // url -> Promise<Uint8Array>
+function fetchBin(url){
+  if(!binCache.has(url)){
+    binCache.set(url, fetch(url, {cache:"no-store"}).then(function(r){
+      if(!r.ok) throw new Error("download failed ("+r.status+")");
+      return r.arrayBuffer();
+    }).then(function(b){ return new Uint8Array(b); }));
+  }
+  return binCache.get(url);
+}
+
+function setState(cls, text){
+  progress.classList.remove("run","ok","err");
+  if (cls) progress.classList.add(cls);
+  stateText.textContent = text;
+}
+function setPct(frac){
+  var p = Math.max(0, Math.min(100, Math.round(frac*100)));
+  barI.style.width = p+"%"; pctText.textContent = p+"%";
+}
+function logLine(s){ logPre.textContent += s+"\n"; logPre.scrollTop = logPre.scrollHeight; }
+function strip(s){ return String(s).replace(/\x1b\[[0-9;]*m/g,"").replace(/[\r\n]+$/,""); }
+
+// ESP32-C5 boards flash via the ROM bootloader directly (patchEspLoaderForC5,
+// c5flash.js) instead of esptool-js's normal RAM-stub flow, since uploading
+// the stub to the C5's native USB-Serial/JTAG interface is what used to drop
+// the connection ("Failed to start stub", "Unexpected response"). This retry
+// loop stays on top as a safety net for unrelated, transient OS/Web-Serial
+// hiccups -- each attempt opens a fresh Transport (same already-granted
+// port, no new picker prompt), so do that automatically instead of making
+// the user click Install repeatedly by hand.
+var MAX_FLASH_ATTEMPTS = 3;
+
+var flashing = false;
+installBtn.addEventListener("click", async function(){
+  if (flashing) return;
+  var board = current;
+  flashing = true;
+  installBtn.disabled = true;
+  boardSel.disabled = true;
+  verSel.disabled = true;
+  eraseChk.disabled = true;
+  modalTitle.textContent = "Installing "+board.label;
+  modalCloseBtn.style.display = "none";
+  modalDoneBtn.style.display = "none";
+  doneNote.style.display = "none";
+  progress.style.display = "";
+  logDetails.style.display = "";
+  logPre.textContent = "";
+  installOverlay.style.display = "flex";
+  setState("run", "Connecting…"); setPct(0);
+  var term = { clean(){}, writeLine:function(d){ logLine(strip(d)); }, write:function(d){ logLine(strip(d)); } };
+
+  var port;
+  try {
+    port = await navigator.serial.requestPort();
+  } catch (err) {
+    // user cancelled the port picker -- not a real failure
+    installOverlay.style.display = "none";
+    flashing = false;
+    installBtn.disabled = false;
+    boardSel.disabled = false;
+    verSel.disabled = false;
+    eraseChk.disabled = false;
+    return;
+  }
+
+  var binP = fetchBin(binUrl(board)); // starts (or reuses) the download
+  var lastErr = null;
+  for (var attempt = 1; attempt <= MAX_FLASH_ATTEMPTS; attempt++) {
+    var transport = new Transport(port, true);
+    try {
+      if (attempt > 1) setState("run", "Retrying ("+attempt+"/"+MAX_FLASH_ATTEMPTS+")…");
+      var loader = new ESPLoader({ transport: transport, baudrate: 115200, terminal: term, debugLogging: false });
+      patchEspLoaderForC5(loader, { onEraseStart: function(){ setState("run", "Erasing flash (ROM mode)…"); } });
+      var chip = await loader.main();
+      setState("run", "Detected "+chip+" · writing…");
+      var trimmed = trimFlashImage(await binP, 0);
+      await loader.writeFlash({
+        fileArray: [{ data: trimmed.data, address: trimmed.address }],
+        flashMode: "keep", flashFreq: "keep", flashSize: "keep",
+        eraseAll: eraseChk.checked, compress: true,
+        reportProgress: function(idx, written, total){ setState("run", "Writing…"); setPct(total ? written/total : 0); }
+      });
+      setPct(1);
+      setState("run", "Resetting…");
+      try { await loader.after("hard_reset"); } catch(e) {}
+      setState("ok", "Done ✓");
+      lastErr = null;
+      break;
+    } catch (err) {
+      lastErr = err;
+    } finally {
+      try { await transport.disconnect(); } catch(e) {}
+    }
+    if (lastErr && attempt < MAX_FLASH_ATTEMPTS) {
+      var retryMsg = (lastErr && lastErr.message) ? lastErr.message : String(lastErr);
+      logLine("Attempt "+attempt+" failed ("+retryMsg+") -- retrying…");
+      await new Promise(function(r){ setTimeout(r, 1000); });
+    }
+  }
+
+  if (lastErr) {
+    var msg = (lastErr && lastErr.message) ? lastErr.message : String(lastErr);
+    logLine("ERROR: "+msg);
+    setState("err", "Failed after "+MAX_FLASH_ATTEMPTS+" attempts — "+msg);
+    modalTitle.textContent = "Install failed";
+  } else {
+    modalTitle.textContent = "Install complete";
+    doneNote.style.display = "";
+  }
+  modalCloseBtn.style.display = "";
+  modalDoneBtn.style.display = "";
+
+  flashing = false;
+  installBtn.disabled = false;
+  boardSel.disabled = false;
+  verSel.disabled = false;
+  eraseChk.disabled = false;
+});
+</script>
+</body>
+</html>
